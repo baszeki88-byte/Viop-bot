@@ -164,6 +164,7 @@ def _fmt_lot(n):
 def _is_bofa(r): return str(r.get("brokerage", "")).upper() in BOFA_CODES
 
 async def fetch_akd(sym):
+    global AKD_WS_URL  # <--- HATA BURADAYDI, FONKSİYONUN EN BAŞINA TAŞINDI
     base = akd_base(sym)
     if base.startswith("XU"): return None, "endeks"
     if not AKD_WS_URL: return None, "AKD_WS_URL ayarlı değil"
@@ -201,7 +202,6 @@ async def fetch_akd(sym):
         err = str(e).lower()
         if any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid", "429", "too many requests")):
             await send_admin_alert("🔑 <b>AKD bağlantısı reddedildi veya limit aşıldı.</b>\nSorgular geçici olarak durduruldu. Lütfen AKD_WS_URL'yi güncelleyin.", "akd_auth")
-            global AKD_WS_URL
             AKD_WS_URL = None
             return None, "bağlantı reddedildi veya limit aşıldı"
         return None, "bağlantı hatası"
@@ -646,7 +646,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                 if history_str: trend_msg += history_str
                 if fibo_alert: trend_msg += "\n" + fibo_alert
                 
-                # Trend devam ederken AKD eklemesi (2. ve sonraki sinyaller)
                 if trk["count"] >= 2:
                     trend_msg += await get_akd_text(sym, direction)
                 
