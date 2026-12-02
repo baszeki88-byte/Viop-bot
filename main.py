@@ -146,7 +146,7 @@ AKD_WS_URL = os.environ.get("AKD_WS_URL")
 AKD_WS_ORIGIN = os.environ.get("AKD_WS_ORIGIN")
 AKD_TIMEOUT = 10
 AKD_COLLECT_SECS = 2
-AKD_CACHE = {}; AKD_CACHE_TTL = 60
+AKD_CACHE = {}; AKD_CACHE_TTL = 1800  # 30 dakika
 BOFA_CODES = {c.strip().upper() for c in os.environ.get("AKD_BOFA_CODES", "MLB").split(",") if c.strip()}
 BOFA_STATE = {}
 
@@ -199,9 +199,11 @@ async def fetch_akd(sym):
     except Exception as e:
         logger.warning(f"AKD hatası ({sym}): {e}")
         err = str(e).lower()
-        if any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid")):
-            await send_admin_alert("🔑 <b>AKD bağlantısı reddedildi.</b>\nAKD_WS_URL (init_data) süresi dolmuş olabilir; tarayıcıdan yeni adresi alıp Render ortam değişkenini güncelle.", "akd_auth")
-            return None, "bağlantı reddedildi, adres yenilenmeli"
+        if any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid", "429", "too many requests")):
+            await send_admin_alert("🔑 <b>AKD bağlantısı reddedildi veya limit aşıldı.</b>\nSorgular geçici olarak durduruldu. Lütfen AKD_WS_URL'yi güncelleyin.", "akd_auth")
+            global AKD_WS_URL
+            AKD_WS_URL = None
+            return None, "bağlantı reddedildi veya limit aşıldı"
         return None, "bağlantı hatası"
 
 def akd_top3(rows):
@@ -210,7 +212,6 @@ def akd_top3(rows):
     return buyers, sellers
 
 def bofa_update(base, rows):
-    """BofA'nın net yönünü kaydeder; gün içinde yön değiştiyse flip bilgisini döndürür."""
     row = next((r for r in rows if _is_bofa(r)), None)
     if not row: return None
     size = row["net"]["size"]
@@ -218,7 +219,6 @@ def bofa_update(base, rows):
     if sign == 0: return None
     now = datetime.now(TIMEZONE); today = now.date(); hhmm = now.strftime("%H:%M")
     st = BOFA_STATE.get(base)
-    
     if not st or st["date"] != today:
         BOFA_STATE[base] = {"date": today, "sign": sign, "flip": None, "alerted": False}
         return None
@@ -270,9 +270,7 @@ async def get_akd_text(sym, direction):
     return txt or "\n\n🏦 <b>AKD:</b> verisi alınamadı ⚠️ <i>(veri boş)</i>"
 
 async def akd_watch():
-    """Tüm hisselerde BofA yön değişimini izler ve değişince uyarı yollar."""
     if not AKD_WS_URL or not is_market_open(): return
-    # Tüm listeyi tarıyoruz (Pozisyon olsun veya olmasın)
     for sym in ALL_SYMBOLS:
         base = akd_base(sym)
         if base.startswith("XU"): continue
@@ -294,11 +292,9 @@ async def akd_watch():
             pos = KOSAN_AT_TRADES.get(sym) or TREND_TRACKERS.get(sym)
             if pos:
                 pos_txt = f"\n📌 <b>Açık pozisyon yönün: {pos['direction']}</b>"
-                # Eğer açık işlem varsa ilk sinyal mesajına yanıt olarak at
                 reply_ids = pos.get("msg_ids")
                 await send_all(flip_msg + pos_txt, reply_ids)
             else:
-                # Açık işlem yoksa normal bilgi mesajı olarak at
                 await send_all(flip_msg + "\n📭 <i>Bu hissede açık pozisyon yok, bilgi amaçlıdır.</i>")
                 
             st["alerted"] = True
@@ -526,7 +522,6 @@ async def track_kosan(sym, df5, df_1h):
         msg = (f"🚨 <b>{sym} İŞLEM KAPANDI</b> 🚨\n{reason}\n📊 <b>K/Z (ort. maliyete göre):</b> %{pnl:+.2f}\n🔎 <b>Tarama:</b> {scan_txt()} | <b>Tetikleyen 5M mum:</b> {bar_txt(ts, '5m')}\nYeni sinyaller aranıyor.")
         await send_all(msg, ids); 
         
-        # Trend geçmişine sonucu ekle (TP veya SL)
         if sym in TREND_TRACKERS:
             TREND_TRACKERS[sym].setdefault("history", []).append({
                 "dir": trade["direction"], 
@@ -544,15 +539,12 @@ async def track_kosan(sym, df5, df_1h):
         if len(df_1h) > 20:
             rsi_series = get_rsi(df_1h['close'], 8); last_idx = len(df_1h) - 1
             
-            # Zeki Bey İlk Teyit Kısmı (Korundu)
             if not trade.get("zb_teyit_sent", False):
                 if check_zeki_bey_series(rsi_series, last_idx, trade["direction"], ZB_LOOKBACK, ZB_ORDER):
                     trade["zb_teyit_sent"] = True
                     msg = f"🕵️‍♂️ <b>ZEKİ BEY TEYİDİ - {sym}</b>\n1H RSI {trade['direction']} yönlü tepe/dip kırılımı gerçekleşti. İşlem teyit edildi."
                     await send_all(msg, ids)
                     save_trades()
-                    
-            # Zeki Bey Ters Uyarı Kısmı (İsteğin üzerine KALDIRILDI)
                     
     if changed: save_trades()
 
@@ -627,10 +619,8 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
             if zb_signal:
                 msg += (f"\n\n🕵️‍♂️ <b>Zeki Bey Özel Sinyali!</b>\n1H RSI tepe/dip kırılımı gerçekleşti."); zeki_sent = True
         
-        # --- AKD (Alıcı/Satıcı) ---
         msg += await get_akd_text(sym, direction)
                 
-        # --- AKILLI TREND TAKİP SİNYAL MANTIĞI ---
         trend_msg = ""
         if sym not in TREND_TRACKERS:
             TREND_TRACKERS[sym] = {"direction": direction, "count": 1, "entry": entry, "time": datetime.now(TIMEZONE), "history": []}
@@ -646,10 +636,8 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                         res_icon = "✅" if h["result"] == "TP" else "❌"
                         history_str += f"{res_icon} {h['dir']} Giriş: {h['entry']:.2f} | Çıkış: {h['exit']:.2f} (%{h['pnl']:+.2f})\n"
                 
-                # Fibo Uyarısını çek
                 fibo_alert = await get_nearest_weekly_fibo_alert(sym, entry, direction)
                 
-                # Eğer önceki TP olduysa ve aynı yönlü sinyal geldiyse VURGULA
                 if "history" in trk and trk["history"] and trk["history"][-1]["result"] == "TP":
                     trend_msg = f"\n\n🟢 <b><u>➕ {trk['count']}. {direction} SİNYALİ (MOMENTUM DEVAM EDİYOR - ÖNCEKİ İŞLEM TP OLDU)</u></b> 🟢\n• İlk Giriş: {trk['entry']:,.2f} | Şu An: {entry:,.2f}"
                 else:
@@ -658,8 +646,11 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                 if history_str: trend_msg += history_str
                 if fibo_alert: trend_msg += "\n" + fibo_alert
                 
+                # Trend devam ederken AKD eklemesi (2. ve sonraki sinyaller)
+                if trk["count"] >= 2:
+                    trend_msg += await get_akd_text(sym, direction)
+                
             else:
-                # Yön değişti, geçmişi sıfırla
                 trend_msg = f"\n\n🔄 <b>TREND DÖNÜŞÜ ({trk['direction']} -> {direction})</b>\n• Yeni {direction} başlangıcı: {entry:,.2f}"
                 TREND_TRACKERS[sym] = {"direction": direction, "count": 1, "entry": entry, "time": datetime.now(TIMEZONE), "history": []}
         
@@ -1154,7 +1145,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.add_job(task_haber, CronTrigger(hour="8-23", minute="*/10", timezone=TIMEZONE))
-    sched.add_job(akd_watch, CronTrigger(day_of_week="mon-fri", hour="10-17", minute="3-58/10", timezone=TIMEZONE))
+    sched.add_job(akd_watch, CronTrigger(day_of_week="mon-fri", hour="10-17", minute="5-55/30", timezone=TIMEZONE))
     
     sched.start()
     logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo + Gelişmiş Haber + AKD (BofA izleme) modülü entegre edildi.")
