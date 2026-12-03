@@ -16,11 +16,6 @@ import borsapy as bp
 import pytz
 import holidays
 
-try:
-    import websockets
-except ImportError:
-    websockets = None
-
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -138,195 +133,6 @@ def closed_only(df, tf):
     if df is None or df.empty: return df
     now = datetime.now(TIMEZONE); close_t = df.index + pd.Timedelta(minutes=TF_MINUTES[tf]); mask = close_t <= now
     after_close = (df.index.date == now.date()) & (now.time() >= dt_time(18, 5)); return df[mask | after_close]
-
-# ==========================================
-# AKD MODÜLÜ (Veri Terminali WebSocket)
-# ==========================================
-# Render ortam değişkenleri:
-#   AKD_WS_URL      -> (zorunlu) tarayıcıdan kopyalanan tam wss://...?init_data=... adresi
-#   AKD_WS_ORIGIN   -> (opsiyonel) bağlantı reddedilirse Origin değeri (https://...)
-#   AKD_BOFA_CODES  -> (opsiyonel) BofA'nın AKD'deki kurum kodu, virgülle birden fazla olabilir (varsayılan: MLB)
-AKD_WS_URL = os.environ.get("AKD_WS_URL")
-AKD_WS_ORIGIN = os.environ.get("AKD_WS_ORIGIN")
-AKD_TIMEOUT = 10
-AKD_COLLECT_SECS = 2
-AKD_CACHE = {}; AKD_CACHE_TTL = 60
-BOFA_CODES = {c.strip().upper() for c in os.environ.get("AKD_BOFA_CODES", "MLB").split(",") if c.strip()}
-BOFA_STATE = {}
-
-# Kurum kodu -> kısa ad. Bilinmeyen kodlar kodla gösterilir; eksikleri buraya ekleyebilirsin.
-BROKER_NAMES = {"YKR": "Yapı Kr.", "AKM": "Ak Yat.", "GRM": "Garanti", "TAC": "Tacirler", "VKY": "Vakıf Yat.", "DZY": "Deniz Yat."}
-for _c in BOFA_CODES: BROKER_NAMES[_c] = "BofA"
-
-def akd_base(sym): return sym.replace("1!", "")
-
-def _fmt_lot(n):
-    a = abs(n)
-    if a >= 1_000_000: return f"{n / 1_000_000:+.2f}M"
-    if a >= 1_000: return f"{n / 1_000:+.0f}B"
-    return f"{n:+d}"
-
-def _is_bofa(r): return str(r.get("brokerage", "")).upper() in BOFA_CODES
-
-try: AKD_WATCH_MINUTES = max(5, int(os.environ.get("AKD_WATCH_MINUTES", "10") or 10))
-except ValueError: AKD_WATCH_MINUTES = 10
-AKD_WATCH_PER_SYM = 4
-
-def _akd_connect_kwargs():
-    kw = {"open_timeout": 8, "max_size": 8_000_000}
-    if AKD_WS_ORIGIN: kw["origin"] = AKD_WS_ORIGIN
-    return kw
-
-async def _akd_collect(ws, base, timeout):
-    """Açık bir bağlantıda tek hisse için subscribe eder, akd_update mesajlarını birleştirir."""
-    await ws.send(json.dumps({"type": "subscribe", "data": {"symbol": base}}))
-    end = time_module.time() + timeout
-    merged = {}; meta = None
-    while time_module.time() < end:
-        try: raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, end - time_module.time()))
-        except asyncio.TimeoutError: break
-        try: m = json.loads(raw)
-        except Exception: continue
-        d = m.get("data") or {}
-        if m.get("type") == "market_update" and d.get("type") == "akd_update":
-            inner = d.get("data") or {}
-            if inner.get("symbol") == base and inner.get("rows"):
-                for r in inner["rows"]:
-                    if r.get("brokerage") and isinstance(r.get("net"), dict): merged[r["brokerage"]] = r
-                meta = inner
-                end = min(end, time_module.time() + AKD_COLLECT_SECS)
-    try: await ws.send(json.dumps({"type": "unsubscribe", "data": {"symbol": base}}))
-    except Exception: pass
-    if not merged: return None
-    return {"as_of": meta.get("as_of"), "sums": meta.get("sums") or {}, "rows": list(merged.values())}
-
-async def _akd_handle_error(sym, e):
-    msg = str(e)
-    if AKD_WS_URL: msg = msg.replace(AKD_WS_URL, "***")
-    code = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
-    tag = f"HTTP {code}" if code else type(e).__name__
-    logger.warning(f"AKD hatası ({sym}): {type(e).__name__}: {msg} [{tag}]")
-    err = (msg + " " + str(code or "")).lower()
-    if code in (401, 403, 429) or any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid")):
-        await send_admin_alert(f"🔑 <b>AKD bağlantısı reddedildi</b> [{tag}].\nAKD_WS_URL (init_data) süresi dolmuş, eksik kopyalanmış ya da sunucu engelliyor olabilir. Yeni adresi alıp Render ortam değişkenini güncelle. Sinyaller 'AKD alınamadı' notuyla devam ediyor.", "akd_auth")
-        return f"bağlantı reddedildi [{tag}]"
-    return f"bağlantı hatası [{tag}]"
-
-async def fetch_akd(sym):
-    """(akd_dict, hata_nedeni) döner. Başarılıysa hata_nedeni None."""
-    base = akd_base(sym)
-    if base.startswith("XU"): return None, "endeks"
-    if not AKD_WS_URL: return None, "AKD_WS_URL ayarlı değil"
-    if websockets is None: return None, "websockets kurulu değil"
-    cached = AKD_CACHE.get(base)
-    if cached and time_module.time() - cached[1] < AKD_CACHE_TTL: return cached[0], None
-    try:
-        async with websockets.connect(AKD_WS_URL, **_akd_connect_kwargs()) as ws:
-            result = await _akd_collect(ws, base, AKD_TIMEOUT)
-        if not result: return None, "zaman aşımı, AKD mesajı gelmedi"
-        AKD_CACHE[base] = (result, time_module.time())
-        return result, None
-    except Exception as e:
-        return None, await _akd_handle_error(sym, e)
-
-def akd_top3(rows):
-    buyers = sorted([r for r in rows if r["net"]["size"] > 0], key=lambda r: r["net"]["size"], reverse=True)[:3]
-    sellers = sorted([r for r in rows if r["net"]["size"] < 0], key=lambda r: r["net"]["size"])[:3]
-    return buyers, sellers
-
-def bofa_update(base, rows):
-    """BofA'nın net yönünü kaydeder; gün içinde yön değiştiyse flip bilgisini tutar."""
-    row = next((r for r in rows if _is_bofa(r)), None)
-    if not row: return
-    size = row["net"]["size"]
-    sign = 1 if size > 0 else (-1 if size < 0 else 0)
-    if sign == 0: return
-    now = datetime.now(TIMEZONE); today = now.date(); hhmm = now.strftime("%H:%M")
-    st = BOFA_STATE.get(base)
-    if not st or st["date"] != today:
-        BOFA_STATE[base] = {"date": today, "sign": sign, "flip": None, "alerted": False}
-    elif st["sign"] != sign:
-        st["flip"] = {"from": st["sign"], "to": sign, "time": hhmm}
-        st["sign"] = sign; st["alerted"] = False
-
-def bofa_note(base, buyers, sellers):
-    st = BOFA_STATE.get(base)
-    if not st or not st.get("flip"): return ""
-    if not any(_is_bofa(r) for r in buyers + sellers): return ""
-    fl = st["flip"]; side = {1: "Alıcı", -1: "Satıcı"}
-    return f"🔄 <b>BofA gün içinde {side[fl['from']]} → {side[fl['to']]} tarafına geçti</b> <i>({fl['time']} civarında fark edildi)</i>"
-
-def format_akd(akd, direction, base, with_note=True):
-    try:
-        rows = akd.get("rows") or []
-        pos_total = (akd.get("sums") or {}).get("pos") or 0
-        bofa_update(base, rows)
-        buyers, sellers = akd_top3(rows)
-        if not buyers and not sellers: return ""
-        name = lambda r: BROKER_NAMES.get(str(r["brokerage"]).upper(), r["brokerage"])
-        def line(r):
-            pct = f" %{abs(r['net']['size']) / pos_total * 100:.0f}" if pos_total else ""
-            return f"{name(r)} {_fmt_lot(r['net']['size'])}{pct} (ort. {r['net']['cost']:.2f})"
-        buy_sum = sum(r["net"]["size"] for r in buyers); sell_sum = abs(sum(r["net"]["size"] for r in sellers))
-        out = [f"\n\n🏦 <b>AKD ({akd.get('as_of', '?')} itibarıyla)</b>"]
-        if buyers: out.append("🟢 <b>Alıcı:</b> " + " | ".join(line(r) for r in buyers))
-        if sellers: out.append("🔴 <b>Satıcı:</b> " + " | ".join(line(r) for r in sellers))
-        if direction == "LONG": out.append(("✅ Alıcı tarafı ağır" if buy_sum > sell_sum else "⚠️ Satıcı tarafı ağır") + " <i>(ilk 3 kurum, günlük net)</i>")
-        elif direction == "SHORT": out.append(("✅ Satıcı tarafı ağır" if sell_sum > buy_sum else "⚠️ Alıcı tarafı ağır") + " <i>(ilk 3 kurum, günlük net)</i>")
-        if with_note:
-            note = bofa_note(base, buyers, sellers)
-            if note: out.append(note)
-        return "\n".join(out)
-    except Exception as e:
-        logger.warning(f"AKD biçimlendirme hatası: {e}"); return ""
-
-async def get_akd_text(sym, direction):
-    base = akd_base(sym)
-    if base.startswith("XU"): return ""
-    try: akd, reason = await asyncio.wait_for(fetch_akd(sym), timeout=AKD_TIMEOUT + 6)
-    except Exception as e:
-        logger.warning(f"AKD alınamadı ({sym}): {e}"); akd, reason = None, "zaman aşımı"
-    if not akd: return f"\n\n🏦 <b>AKD:</b> verisi alınamadı ⚠️ <i>({reason})</i>"
-    txt = format_akd(akd, direction, base)
-    return txt or "\n\n🏦 <b>AKD:</b> verisi alınamadı ⚠️ <i>(veri boş)</i>"
-
-async def send_bofa_flip(sym, base, akd):
-    st = BOFA_STATE[base]; fl = st["flip"]; side = {1: "ALICI", -1: "SATICI"}
-    head = f"🔄 <b>BofA YÖN DEĞİŞTİRDİ - {sym}</b>\n{side[fl['from']]} ➜ <b>{side[fl['to']]}</b> <i>({fl['time']} civarında fark edildi)</i>"
-    pos = KOSAN_AT_TRADES.get(sym); trk = TREND_TRACKERS.get(sym)
-    pos_dir = (pos or trk or {}).get("direction")
-    if pos_dir:
-        aligned = (pos_dir == "LONG" and fl["to"] == 1) or (pos_dir == "SHORT" and fl["to"] == -1)
-        head += f"\n📌 <b>{'Açık işlemin' if pos else 'Trend takibin'}:</b> {pos_dir} → " + ("✅ BofA yönünün lehine döndü" if aligned else "⚠️ BofA yönünün aleyhine döndü")
-    else:
-        head += "\nℹ️ <i>Açık işlemin yok; bilgi amaçlı BofA yön değişimi bildirimi.</i>"
-    await send_all(head + format_akd(akd, None, base, with_note=False), pos.get("msg_ids") if pos else None)
-
-async def akd_watch():
-    """Tüm BIST listesinde BofA yön değişimini izler (açık pozisyonlar önce, tek bağlantı)."""
-    if not AKD_WS_URL or websockets is None or not is_market_open(): return
-    open_syms = [s for s in BIST_STOCKS if s in KOSAN_AT_TRADES or s in TREND_TRACKERS]
-    ordered = open_syms + [s for s in BIST_STOCKS if s not in open_syms]
-    try:
-        async with websockets.connect(AKD_WS_URL, **_akd_connect_kwargs()) as ws:
-            for sym in ordered:
-                base = akd_base(sym)
-                try:
-                    akd = await _akd_collect(ws, base, AKD_WATCH_PER_SYM)
-                    if not akd: continue
-                    AKD_CACHE[base] = (akd, time_module.time())
-                    rows = akd["rows"]; bofa_update(base, rows)
-                    st = BOFA_STATE.get(base)
-                    if not st or not st.get("flip") or st.get("alerted"): continue
-                    buyers, sellers = akd_top3(rows)
-                    if not any(_is_bofa(r) for r in buyers + sellers): continue
-                    await send_bofa_flip(sym, base, akd)
-                    st["alerted"] = True
-                except websockets.exceptions.ConnectionClosed: raise
-                except Exception as e: logger.warning(f"AKD izleme hatası ({sym}): {e}")
-    except Exception as e:
-        await _akd_handle_error("izleme", e)
-
 
 # --- HAFTALIK FIBO SEVİYE HESABI VE UYARI KONTROLÜ ---
 async def get_nearest_weekly_fibo_alert(sym, current_price, direction):
@@ -649,8 +455,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
             if zb_signal:
                 msg += (f"\n\n🕵️‍♂️ <b>Zeki Bey Özel Sinyali!</b>\n1H RSI tepe/dip kırılımı gerçekleşti."); zeki_sent = True
         
-        # --- AKD (alınamazsa "AKD verisi alınamadı" notu düşer) ---
-        msg += await get_akd_text(sym, direction)
                 
         # --- AKILLI TREND TAKİP SİNYAL MANTIĞI ---
         trend_msg = ""; highlight_banner = ""
@@ -875,20 +679,6 @@ async def cmd_tara(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     async def run_manual_scan(): await tick(force=True); await send_all("✅ Tarama tamamlandı. Sinyal koşulu oluştuysa mesajınız gelmiştir.")
     task = asyncio.create_task(run_manual_scan()); background_tasks.add(task); task.add_done_callback(background_tasks.discard)
 
-async def cmd_akd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/akd ASELS -> hissenin AKD tablosunu kurum KODLARIYLA gösterir (BofA kodunu bulmak için)."""
-    if update.effective_chat.id not in CHAT_IDS: return
-    if not ctx.args: await update.message.reply_text("Kullanım: <code>/akd ASELS</code>", parse_mode="HTML"); return
-    sym = ctx.args[0].upper().replace("1!", "")
-    await update.message.reply_text(f"🏦 {sym} AKD çekiliyor...")
-    akd, reason = await fetch_akd(sym)
-    if not akd: await update.message.reply_text(f"⚠️ AKD verisi alınamadı ({reason})"); return
-    rows = sorted(akd["rows"], key=lambda r: r["net"]["size"], reverse=True)[:40]
-    lines = [f"🏦 <b>{sym} AKD ({akd.get('as_of', '?')})</b>", "<i>Kod | net lot | ort. maliyet</i>"]
-    for r in rows:
-        lines.append(f"<code>{r['brokerage']}</code> {_fmt_lot(r['net']['size'])} ({r['net']['cost']:.2f})")
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
 async def cmd_ozet(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id not in CHAT_IDS: return
     await update.message.reply_text("⏳ Piyasa özeti hazırlanıyor, lütfen bekleyin...")
@@ -986,7 +776,7 @@ async def clear_daily_state():
                        f"• ZB Çıkış: <b>{KOSAN_DAILY_STATS['zb_exit']}</b>")
         await send_all(summary_msg)
         
-        DATA_CACHE.clear(); LATEST_PRICES.clear(); AKD_CACHE.clear(); BOFA_STATE.clear()
+        DATA_CACHE.clear(); LATEST_PRICES.clear()
         KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         save_trades()
     await send_all("🧹 <b>Gün Sonu Temizliği</b>\nSaat 18:30 oldu. Günlük istatistikler sıfırlandı. <b>Açık pozisyonlar (Trend Takip Dahil) korunuyor ve yarın takip edilecek.</b>")
@@ -1142,8 +932,7 @@ async def post_init(application: Application) -> None:
         BotCommand("start", "Sistemi başlat ve menüyü göster"),
         BotCommand("tara", "Anında tarama yap"),
         BotCommand("pozlar", "Açık pozisyonları göster"),
-        BotCommand("ozet", "Piyasa özetini göster"),
-        BotCommand("akd", "Hissenin AKD tablosunu kurum koduyla göster")
+        BotCommand("ozet", "Piyasa özetini göster")
     ]
     await application.bot.set_my_commands(commands)
 
@@ -1162,7 +951,6 @@ bot_app.add_handler(CommandHandler(["help", "yardim", "durum"], cmd_help, filter
 bot_app.add_handler(CommandHandler("tara", cmd_tara, filters=auth_filter))
 bot_app.add_handler(CommandHandler(["pozlar", "poz"], cmd_pozlar, filters=auth_filter))
 bot_app.add_handler(CommandHandler("ozet", cmd_ozet, filters=auth_filter))
-bot_app.add_handler(CommandHandler("akd", cmd_akd, filters=auth_filter))
 bot_app.add_handler(CallbackQueryHandler(button_callback))
 bot_app.add_handler(MessageHandler(filters.TEXT & auth_filter, analyze_symbol))
 
@@ -1189,10 +977,9 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.add_job(task_haber, CronTrigger(hour="8-23", minute="*/10", timezone=TIMEZONE))
-    sched.add_job(akd_watch, CronTrigger(day_of_week="mon-fri", hour="10-17", minute=f"3-58/{AKD_WATCH_MINUTES}", timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo + Gelişmiş Haber + AKD (BofA izleme) modülü entegre edildi.")
+    logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo + Gelişmiş Haber modülü entegre edildi.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
