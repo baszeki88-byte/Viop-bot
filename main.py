@@ -201,12 +201,16 @@ async def _akd_collect(ws, base, timeout):
     return {"as_of": meta.get("as_of"), "sums": meta.get("sums") or {}, "rows": list(merged.values())}
 
 async def _akd_handle_error(sym, e):
-    logger.warning(f"AKD hatası ({sym}): {e}")
-    err = str(e).lower()
-    if any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid")):
-        await send_admin_alert("🔑 <b>AKD bağlantısı reddedildi.</b>\nAKD_WS_URL (init_data) süresi dolmuş olabilir; tarayıcıdan yeni adresi alıp Render ortam değişkenini güncelle. Sinyaller 'AKD alınamadı' notuyla devam ediyor.", "akd_auth")
-        return "bağlantı reddedildi, adres yenilenmeli"
-    return "bağlantı hatası"
+    msg = str(e)
+    if AKD_WS_URL: msg = msg.replace(AKD_WS_URL, "***")
+    code = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
+    tag = f"HTTP {code}" if code else type(e).__name__
+    logger.warning(f"AKD hatası ({sym}): {type(e).__name__}: {msg} [{tag}]")
+    err = (msg + " " + str(code or "")).lower()
+    if code in (401, 403, 429) or any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid")):
+        await send_admin_alert(f"🔑 <b>AKD bağlantısı reddedildi</b> [{tag}].\nAKD_WS_URL (init_data) süresi dolmuş, eksik kopyalanmış ya da sunucu engelliyor olabilir. Yeni adresi alıp Render ortam değişkenini güncelle. Sinyaller 'AKD alınamadı' notuyla devam ediyor.", "akd_auth")
+        return f"bağlantı reddedildi [{tag}]"
+    return f"bağlantı hatası [{tag}]"
 
 async def fetch_akd(sym):
     """(akd_dict, hata_nedeni) döner. Başarılıysa hata_nedeni None."""
