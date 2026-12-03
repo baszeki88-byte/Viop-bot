@@ -142,14 +142,19 @@ def closed_only(df, tf):
 # ==========================================
 # AKD MODÜLÜ (Veri Terminali WebSocket)
 # ==========================================
+# Render ortam değişkenleri:
+#   AKD_WS_URL      -> (zorunlu) tarayıcıdan kopyalanan tam wss://...?init_data=... adresi
+#   AKD_WS_ORIGIN   -> (opsiyonel) bağlantı reddedilirse Origin değeri (https://...)
+#   AKD_BOFA_CODES  -> (opsiyonel) BofA'nın AKD'deki kurum kodu, virgülle birden fazla olabilir (varsayılan: MLB)
 AKD_WS_URL = os.environ.get("AKD_WS_URL")
 AKD_WS_ORIGIN = os.environ.get("AKD_WS_ORIGIN")
 AKD_TIMEOUT = 10
 AKD_COLLECT_SECS = 2
-AKD_CACHE = {}; AKD_CACHE_TTL = 1800  # 30 dakika
+AKD_CACHE = {}; AKD_CACHE_TTL = 60
 BOFA_CODES = {c.strip().upper() for c in os.environ.get("AKD_BOFA_CODES", "MLB").split(",") if c.strip()}
 BOFA_STATE = {}
 
+# Kurum kodu -> kısa ad. Bilinmeyen kodlar kodla gösterilir; eksikleri buraya ekleyebilirsin.
 BROKER_NAMES = {"YKR": "Yapı Kr.", "AKM": "Ak Yat.", "GRM": "Garanti", "TAC": "Tacirler", "VKY": "Vakıf Yat.", "DZY": "Deniz Yat."}
 for _c in BOFA_CODES: BROKER_NAMES[_c] = "BofA"
 
@@ -163,48 +168,62 @@ def _fmt_lot(n):
 
 def _is_bofa(r): return str(r.get("brokerage", "")).upper() in BOFA_CODES
 
+try: AKD_WATCH_MINUTES = max(5, int(os.environ.get("AKD_WATCH_MINUTES", "10") or 10))
+except ValueError: AKD_WATCH_MINUTES = 10
+AKD_WATCH_PER_SYM = 4
+
+def _akd_connect_kwargs():
+    kw = {"open_timeout": 8, "max_size": 8_000_000}
+    if AKD_WS_ORIGIN: kw["origin"] = AKD_WS_ORIGIN
+    return kw
+
+async def _akd_collect(ws, base, timeout):
+    """Açık bir bağlantıda tek hisse için subscribe eder, akd_update mesajlarını birleştirir."""
+    await ws.send(json.dumps({"type": "subscribe", "data": {"symbol": base}}))
+    end = time_module.time() + timeout
+    merged = {}; meta = None
+    while time_module.time() < end:
+        try: raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, end - time_module.time()))
+        except asyncio.TimeoutError: break
+        try: m = json.loads(raw)
+        except Exception: continue
+        d = m.get("data") or {}
+        if m.get("type") == "market_update" and d.get("type") == "akd_update":
+            inner = d.get("data") or {}
+            if inner.get("symbol") == base and inner.get("rows"):
+                for r in inner["rows"]:
+                    if r.get("brokerage") and isinstance(r.get("net"), dict): merged[r["brokerage"]] = r
+                meta = inner
+                end = min(end, time_module.time() + AKD_COLLECT_SECS)
+    try: await ws.send(json.dumps({"type": "unsubscribe", "data": {"symbol": base}}))
+    except Exception: pass
+    if not merged: return None
+    return {"as_of": meta.get("as_of"), "sums": meta.get("sums") or {}, "rows": list(merged.values())}
+
+async def _akd_handle_error(sym, e):
+    logger.warning(f"AKD hatası ({sym}): {e}")
+    err = str(e).lower()
+    if any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid")):
+        await send_admin_alert("🔑 <b>AKD bağlantısı reddedildi.</b>\nAKD_WS_URL (init_data) süresi dolmuş olabilir; tarayıcıdan yeni adresi alıp Render ortam değişkenini güncelle. Sinyaller 'AKD alınamadı' notuyla devam ediyor.", "akd_auth")
+        return "bağlantı reddedildi, adres yenilenmeli"
+    return "bağlantı hatası"
+
 async def fetch_akd(sym):
-    global AKD_WS_URL  # <--- HATA BURADAYDI, FONKSİYONUN EN BAŞINA TAŞINDI
+    """(akd_dict, hata_nedeni) döner. Başarılıysa hata_nedeni None."""
     base = akd_base(sym)
     if base.startswith("XU"): return None, "endeks"
     if not AKD_WS_URL: return None, "AKD_WS_URL ayarlı değil"
     if websockets is None: return None, "websockets kurulu değil"
     cached = AKD_CACHE.get(base)
     if cached and time_module.time() - cached[1] < AKD_CACHE_TTL: return cached[0], None
-    kwargs = {"open_timeout": 8, "max_size": 8_000_000}
-    if AKD_WS_ORIGIN: kwargs["origin"] = AKD_WS_ORIGIN
     try:
-        async with websockets.connect(AKD_WS_URL, **kwargs) as ws:
-            await ws.send(json.dumps({"type": "subscribe", "data": {"symbol": base}}))
-            end = time_module.time() + AKD_TIMEOUT
-            merged = {}; meta = None
-            while time_module.time() < end:
-                try: raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, end - time_module.time()))
-                except asyncio.TimeoutError: break
-                try: m = json.loads(raw)
-                except Exception: continue
-                d = m.get("data") or {}
-                if m.get("type") == "market_update" and d.get("type") == "akd_update":
-                    inner = d.get("data") or {}
-                    if inner.get("symbol") == base and inner.get("rows"):
-                        for r in inner["rows"]:
-                            if r.get("brokerage") and isinstance(r.get("net"), dict): merged[r["brokerage"]] = r
-                        meta = inner
-                        end = min(end, time_module.time() + AKD_COLLECT_SECS)
-            try: await ws.send(json.dumps({"type": "unsubscribe", "data": {"symbol": base}}))
-            except Exception: pass
-        if not merged: return None, "zaman aşımı, AKD mesajı gelmedi"
-        result = {"as_of": meta.get("as_of"), "sums": meta.get("sums") or {}, "rows": list(merged.values())}
+        async with websockets.connect(AKD_WS_URL, **_akd_connect_kwargs()) as ws:
+            result = await _akd_collect(ws, base, AKD_TIMEOUT)
+        if not result: return None, "zaman aşımı, AKD mesajı gelmedi"
         AKD_CACHE[base] = (result, time_module.time())
         return result, None
     except Exception as e:
-        logger.warning(f"AKD hatası ({sym}): {e}")
-        err = str(e).lower()
-        if any(k in err for k in ("401", "403", "forbidden", "unauthorized", "rejected", "invalid", "429", "too many requests")):
-            await send_admin_alert("🔑 <b>AKD bağlantısı reddedildi veya limit aşıldı.</b>\nSorgular geçici olarak durduruldu. Lütfen AKD_WS_URL'yi güncelleyin.", "akd_auth")
-            AKD_WS_URL = None
-            return None, "bağlantı reddedildi veya limit aşıldı"
-        return None, "bağlantı hatası"
+        return None, await _akd_handle_error(sym, e)
 
 def akd_top3(rows):
     buyers = sorted([r for r in rows if r["net"]["size"] > 0], key=lambda r: r["net"]["size"], reverse=True)[:3]
@@ -212,21 +231,19 @@ def akd_top3(rows):
     return buyers, sellers
 
 def bofa_update(base, rows):
+    """BofA'nın net yönünü kaydeder; gün içinde yön değiştiyse flip bilgisini tutar."""
     row = next((r for r in rows if _is_bofa(r)), None)
-    if not row: return None
+    if not row: return
     size = row["net"]["size"]
     sign = 1 if size > 0 else (-1 if size < 0 else 0)
-    if sign == 0: return None
+    if sign == 0: return
     now = datetime.now(TIMEZONE); today = now.date(); hhmm = now.strftime("%H:%M")
     st = BOFA_STATE.get(base)
     if not st or st["date"] != today:
         BOFA_STATE[base] = {"date": today, "sign": sign, "flip": None, "alerted": False}
-        return None
     elif st["sign"] != sign:
         st["flip"] = {"from": st["sign"], "to": sign, "time": hhmm}
         st["sign"] = sign; st["alerted"] = False
-        return st["flip"]
-    return None
 
 def bofa_note(base, buyers, sellers):
     st = BOFA_STATE.get(base)
@@ -235,7 +252,7 @@ def bofa_note(base, buyers, sellers):
     fl = st["flip"]; side = {1: "Alıcı", -1: "Satıcı"}
     return f"🔄 <b>BofA gün içinde {side[fl['from']]} → {side[fl['to']]} tarafına geçti</b> <i>({fl['time']} civarında fark edildi)</i>"
 
-def format_akd(akd, direction, base):
+def format_akd(akd, direction, base, with_note=True):
     try:
         rows = akd.get("rows") or []
         pos_total = (akd.get("sums") or {}).get("pos") or 0
@@ -247,14 +264,14 @@ def format_akd(akd, direction, base):
             pct = f" %{abs(r['net']['size']) / pos_total * 100:.0f}" if pos_total else ""
             return f"{name(r)} {_fmt_lot(r['net']['size'])}{pct} (ort. {r['net']['cost']:.2f})"
         buy_sum = sum(r["net"]["size"] for r in buyers); sell_sum = abs(sum(r["net"]["size"] for r in sellers))
-        if direction == "LONG": verdict = "✅ Alıcı tarafı ağır" if buy_sum > sell_sum else "⚠️ Satıcı tarafı ağır"
-        else: verdict = "✅ Satıcı tarafı ağır" if sell_sum > buy_sum else "⚠️ Alıcı tarafı ağır"
         out = [f"\n\n🏦 <b>AKD ({akd.get('as_of', '?')} itibarıyla)</b>"]
         if buyers: out.append("🟢 <b>Alıcı:</b> " + " | ".join(line(r) for r in buyers))
         if sellers: out.append("🔴 <b>Satıcı:</b> " + " | ".join(line(r) for r in sellers))
-        out.append(verdict + " <i>(ilk 3 kurum, günlük net)</i>")
-        note = bofa_note(base, buyers, sellers)
-        if note: out.append(note)
+        if direction == "LONG": out.append(("✅ Alıcı tarafı ağır" if buy_sum > sell_sum else "⚠️ Satıcı tarafı ağır") + " <i>(ilk 3 kurum, günlük net)</i>")
+        elif direction == "SHORT": out.append(("✅ Satıcı tarafı ağır" if sell_sum > buy_sum else "⚠️ Alıcı tarafı ağır") + " <i>(ilk 3 kurum, günlük net)</i>")
+        if with_note:
+            note = bofa_note(base, buyers, sellers)
+            if note: out.append(note)
         return "\n".join(out)
     except Exception as e:
         logger.warning(f"AKD biçimlendirme hatası: {e}"); return ""
@@ -269,45 +286,55 @@ async def get_akd_text(sym, direction):
     txt = format_akd(akd, direction, base)
     return txt or "\n\n🏦 <b>AKD:</b> verisi alınamadı ⚠️ <i>(veri boş)</i>"
 
+async def send_bofa_flip(sym, base, akd):
+    st = BOFA_STATE[base]; fl = st["flip"]; side = {1: "ALICI", -1: "SATICI"}
+    head = f"🔄 <b>BofA YÖN DEĞİŞTİRDİ - {sym}</b>\n{side[fl['from']]} ➜ <b>{side[fl['to']]}</b> <i>({fl['time']} civarında fark edildi)</i>"
+    pos = KOSAN_AT_TRADES.get(sym); trk = TREND_TRACKERS.get(sym)
+    pos_dir = (pos or trk or {}).get("direction")
+    if pos_dir:
+        aligned = (pos_dir == "LONG" and fl["to"] == 1) or (pos_dir == "SHORT" and fl["to"] == -1)
+        head += f"\n📌 <b>{'Açık işlemin' if pos else 'Trend takibin'}:</b> {pos_dir} → " + ("✅ BofA yönünün lehine döndü" if aligned else "⚠️ BofA yönünün aleyhine döndü")
+    else:
+        head += "\nℹ️ <i>Açık işlemin yok; bilgi amaçlı BofA yön değişimi bildirimi.</i>"
+    await send_all(head + format_akd(akd, None, base, with_note=False), pos.get("msg_ids") if pos else None)
+
 async def akd_watch():
-    if not AKD_WS_URL or not is_market_open(): return
-    for sym in ALL_SYMBOLS:
-        base = akd_base(sym)
-        if base.startswith("XU"): continue
-        try:
-            akd, reason = await fetch_akd(sym)
-            if not akd: continue
-            rows = akd["rows"]; 
-            flip = bofa_update(base, rows)
-            
-            st = BOFA_STATE.get(base)
-            if not st or not st.get("flip") or st.get("alerted"): continue
-            
-            buyers, sellers = akd_top3(rows)
-            if not any(_is_bofa(r) for r in buyers + sellers): continue
-            
-            side = {1: "Alıcı", -1: "Satıcı"}
-            flip_msg = f"🏦 <b>AKD FLIP - {sym}</b>\n🔄 <b>BofA gün içinde {side[st['flip']['from']]} → {side[st['flip']['to']]} tarafına geçti</b> <i>({st['flip']['time']} civarında)</i>"
-            
-            pos = KOSAN_AT_TRADES.get(sym) or TREND_TRACKERS.get(sym)
-            if pos:
-                pos_txt = f"\n📌 <b>Açık pozisyon yönün: {pos['direction']}</b>"
-                reply_ids = pos.get("msg_ids")
-                await send_all(flip_msg + pos_txt, reply_ids)
-            else:
-                await send_all(flip_msg + "\n📭 <i>Bu hissede açık pozisyon yok, bilgi amaçlıdır.</i>")
-                
-            st["alerted"] = True
-        except Exception as e: logger.warning(f"AKD izleme hatası ({sym}): {e}")
+    """Tüm BIST listesinde BofA yön değişimini izler (açık pozisyonlar önce, tek bağlantı)."""
+    if not AKD_WS_URL or websockets is None or not is_market_open(): return
+    open_syms = [s for s in BIST_STOCKS if s in KOSAN_AT_TRADES or s in TREND_TRACKERS]
+    ordered = open_syms + [s for s in BIST_STOCKS if s not in open_syms]
+    try:
+        async with websockets.connect(AKD_WS_URL, **_akd_connect_kwargs()) as ws:
+            for sym in ordered:
+                base = akd_base(sym)
+                try:
+                    akd = await _akd_collect(ws, base, AKD_WATCH_PER_SYM)
+                    if not akd: continue
+                    AKD_CACHE[base] = (akd, time_module.time())
+                    rows = akd["rows"]; bofa_update(base, rows)
+                    st = BOFA_STATE.get(base)
+                    if not st or not st.get("flip") or st.get("alerted"): continue
+                    buyers, sellers = akd_top3(rows)
+                    if not any(_is_bofa(r) for r in buyers + sellers): continue
+                    await send_bofa_flip(sym, base, akd)
+                    st["alerted"] = True
+                except websockets.exceptions.ConnectionClosed: raise
+                except Exception as e: logger.warning(f"AKD izleme hatası ({sym}): {e}")
+    except Exception as e:
+        await _akd_handle_error("izleme", e)
+
 
 # --- HAFTALIK FIBO SEVİYE HESABI VE UYARI KONTROLÜ ---
 async def get_nearest_weekly_fibo_alert(sym, current_price, direction):
     try:
         df_w = await fetch_ohlc_async(sym, "1w", limit=10)
         if df_w is None or len(df_w) < 2: return ""
+        
         prev_w = df_w.iloc[-2]
         pp = (prev_w['high'] + prev_w['low'] + prev_w['close']) / 3
         rng = prev_w['high'] - prev_w['low']
+        
+        # Sadece 0.5 ve 0.618 seviyelerine odaklanıyoruz
         target_levels = [0.5, 0.618]
         fib_prices = []
         for lvl in target_levels:
@@ -315,14 +342,17 @@ async def get_nearest_weekly_fibo_alert(sym, current_price, direction):
             fib_prices.append({"name": f"0.5 Direnç", "price": pp + (rng * lvl), "type": "RES"})
             fib_prices.append({"name": f"0.618 Destek", "price": pp - (rng * lvl), "type": "SUP"})
             fib_prices.append({"name": f"0.618 Direnç", "price": pp + (rng * lvl), "type": "RES"})
+            
+        # Fiyata %0.5'ten daha yakın olan seviyeleri bul
         alerts = []
         for f in fib_prices:
             dist_pct = abs(current_price - f["price"]) / current_price * 100
-            if dist_pct < 0.5:
+            if dist_pct < 0.5: # %0.5 yakınlık toleransı
                 if direction == "LONG" and f["type"] == "SUP":
                     alerts.append(f"🎯 <b>FİBO UYARISI:</b> {f['name']} ({f['price']:.2f}) çok yakın! Tepki alımı gelebilir.")
                 elif direction == "SHORT" and f["type"] == "RES":
                     alerts.append(f"🎯 <b>FİBO UYARISI:</b> {f['name']} ({f['price']:.2f}) çok yakın! Tepki satışı gelebilir.")
+        
         if alerts:
             return "\n• " + "\n• ".join(alerts)
         return ""
@@ -444,6 +474,13 @@ def record_exit(reason, tp_pct=0.0):
             elif abs(tp_pct - 2.5) < 1e-6: st["tp_2_5"] += 1
             elif abs(tp_pct - 1.5) < 1e-6: st["tp_1_5"] += 1
 
+def _trend_record_close(sym, trade, exit_price, pnl, result):
+    """Kapanan işlemi trend takibinin geçmişine yazar (2. aynı yönlü sinyalde TP vurgusu için)."""
+    trk = TREND_TRACKERS.get(sym)
+    if not trk or trk.get("direction") != trade["direction"]: return
+    trk.setdefault("history", []).append({"dir": trade["direction"], "entry": float(trade["avg_cost"]), "exit": float(exit_price), "pnl": float(pnl), "result": result})
+    trk["history"] = trk["history"][-5:]
+
 def check_zeki_bey_series(rsi_series, idx, direction, lookback=18, order=2):
     min_needed = max(10, order * 2 + 3)
     if idx < min_needed: return False
@@ -489,7 +526,7 @@ async def track_kosan(sym, df5, df_1h):
             exit_p = min(op, trade["sl"]) if long else max(op, trade["sl"])
             pnl = (exit_p - trade["avg_cost"]) / trade["avg_cost"] * 100 * (1 if long else -1)
             gap_txt = " (gap ile açılıştan)" if exit_p != trade["sl"] else ""
-            reason = f"🛑 <b>STOP OLDU</b> ({exit_p:,.2f}){gap_txt}"; closed = True; break
+            reason = f"🛑 <b>STOP OLDU</b> ({exit_p:,.2f}){gap_txt}"; closed = True; exit_price = exit_p; break
             
         if trade["status"] == "WAITING_2ND":
             ema = float(bar['ema50'])
@@ -516,23 +553,11 @@ async def track_kosan(sym, df5, df_1h):
         tp_hit = hi >= trade["tp"] if long else lo <= trade["tp"]
         if tp_hit:
             pnl = (trade["tp"] - trade["avg_cost"]) / trade["avg_cost"] * 100 * (1 if long else -1)
-            reason = f"🎯 <b>TP VURULDU (TAM KÂR)</b> ({trade['tp']:,.2f})"; closed = True; break
+            reason = f"🎯 <b>TP VURULDU (TAM KÂR)</b> ({trade['tp']:,.2f})"; closed = True; exit_price = trade["tp"]; break
             
     if closed:
         msg = (f"🚨 <b>{sym} İŞLEM KAPANDI</b> 🚨\n{reason}\n📊 <b>K/Z (ort. maliyete göre):</b> %{pnl:+.2f}\n🔎 <b>Tarama:</b> {scan_txt()} | <b>Tetikleyen 5M mum:</b> {bar_txt(ts, '5m')}\nYeni sinyaller aranıyor.")
-        await send_all(msg, ids); 
-        
-        if sym in TREND_TRACKERS:
-            TREND_TRACKERS[sym].setdefault("history", []).append({
-                "dir": trade["direction"], 
-                "entry": trade["avg_cost"], 
-                "exit": trade["tp"] if "TP" in reason else trade["sl"], 
-                "pnl": pnl, 
-                "result": "TP" if "TP" in reason else "SL"
-            })
-            TREND_TRACKERS[sym]["history"] = TREND_TRACKERS[sym]["history"][-5:]
-            
-        del KOSAN_AT_TRADES[sym]; save_trades()
+        await send_all(msg, ids); _trend_record_close(sym, trade, exit_price, pnl, "TP" if "TP" in reason else "SL"); del KOSAN_AT_TRADES[sym]; save_trades()
         record_exit("TP" if "TP" in reason else "SL", trade["tp_pct"] if "TP" in reason else 0); return
         
     if df_1h is not None:
@@ -545,6 +570,7 @@ async def track_kosan(sym, df5, df_1h):
                     msg = f"🕵️‍♂️ <b>ZEKİ BEY TEYİDİ - {sym}</b>\n1H RSI {trade['direction']} yönlü tepe/dip kırılımı gerçekleşti. İşlem teyit edildi."
                     await send_all(msg, ids)
                     save_trades()
+                    
                     
     if changed: save_trades()
 
@@ -619,9 +645,11 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
             if zb_signal:
                 msg += (f"\n\n🕵️‍♂️ <b>Zeki Bey Özel Sinyali!</b>\n1H RSI tepe/dip kırılımı gerçekleşti."); zeki_sent = True
         
+        # --- AKD (alınamazsa "AKD verisi alınamadı" notu düşer) ---
         msg += await get_akd_text(sym, direction)
                 
-        trend_msg = ""
+        # --- AKILLI TREND TAKİP SİNYAL MANTIĞI ---
+        trend_msg = ""; highlight_banner = ""
         if sym not in TREND_TRACKERS:
             TREND_TRACKERS[sym] = {"direction": direction, "count": 1, "entry": entry, "time": datetime.now(TIMEZONE), "history": []}
             trend_msg = f"\n\n📌 <b>1. SİNYAL (Trend Başlangıcı)</b>\n• Ters sinyal gelene kadar takip edilebilir."
@@ -629,6 +657,7 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
             trk = TREND_TRACKERS[sym]
             if trk["direction"] == direction:
                 trk["count"] += 1
+                # Geçmişi kontrol et
                 history_str = ""
                 if "history" in trk and trk["history"]:
                     history_str = "\n\n📜 <b>Geçmiş İşlemler:</b>\n"
@@ -636,24 +665,31 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                         res_icon = "✅" if h["result"] == "TP" else "❌"
                         history_str += f"{res_icon} {h['dir']} Giriş: {h['entry']:.2f} | Çıkış: {h['exit']:.2f} (%{h['pnl']:+.2f})\n"
                 
+                # Son işlemin sonucuna göre akıllı yorum
+                last_result_msg = ""
+                if "history" in trk and trk["history"]:
+                    last_trade = trk["history"][-1]
+                    if last_trade["result"] == "TP":
+                        last_result_msg = f"🔥 <b>MOMENTUM KAZANILDI:</b> Önceki işlem TP oldu!"
+                    elif last_trade["result"] == "SL":
+                        last_result_msg = f"⚠️ <b>TREND HENÜZ BAŞLAMADI:</b> Önceki işlem SL oldu."
+                
+                if trk.get("history") and trk["history"][-1]["result"] == "TP":
+                    highlight_banner = f"🟢🟢🟢 <b>{trk['count']}. {direction} SİNYALİ — ÖNCEKİ İŞLEM TP OLDU, TREND DEVAM EDİYOR!</b> 🟢🟢🟢"
+                # Fibo Uyarısını çek
                 fibo_alert = await get_nearest_weekly_fibo_alert(sym, entry, direction)
                 
-                if "history" in trk and trk["history"] and trk["history"][-1]["result"] == "TP":
-                    trend_msg = f"\n\n🟢 <b><u>➕ {trk['count']}. {direction} SİNYALİ (MOMENTUM DEVAM EDİYOR - ÖNCEKİ İŞLEM TP OLDU)</u></b> 🟢\n• İlk Giriş: {trk['entry']:,.2f} | Şu An: {entry:,.2f}"
-                else:
-                    trend_msg = f"\n\n➕ <b>TREND EKLEMESİ ({direction} #{trk['count']})</b>\n• İlk Giriş: {trk['entry']:,.2f} | Şu An: {entry:,.2f}"
-                
+                trend_msg = f"\n\n➕ <b>TREND EKLEMESİ ({direction} #{trk['count']})</b>\n• İlk Giriş: {trk['entry']:,.2f} | Şu An: {entry:,.2f}\n• {last_result_msg}"
                 if history_str: trend_msg += history_str
                 if fibo_alert: trend_msg += "\n" + fibo_alert
                 
-                if trk["count"] >= 2:
-                    trend_msg += await get_akd_text(sym, direction)
-                
             else:
+                # Yön değişti, geçmişi sıfırla
                 trend_msg = f"\n\n🔄 <b>TREND DÖNÜŞÜ ({trk['direction']} -> {direction})</b>\n• Yeni {direction} başlangıcı: {entry:,.2f}"
                 TREND_TRACKERS[sym] = {"direction": direction, "count": 1, "entry": entry, "time": datetime.now(TIMEZONE), "history": []}
         
         msg += trend_msg
+        if highlight_banner: msg = highlight_banner + "\n\n" + msg
                 
         ids = await send_all(msg)
         KOSAN_LAST_SIGNAL[sym] = bar_time
@@ -754,8 +790,7 @@ def build_positions_text():
 async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id not in CHAT_IDS: return
     text = update.message.text.upper().replace("/", "").strip()
-    if not text.isalnum() and "!" not in text: return
-    if len(text) < 2 or len(text) > 10: return
+    if not text.isalnum() or len(text) < 2 or len(text) > 10: return
     if text in ["START", "HELP", "YARDIM", "TARA", "OZET", "POZLAR", "POZ"]: return
     if text not in ALL_SYMBOLS: await update.message.reply_text(f"❌ '{text}' tarama listesinde bulunamadı."); return
     await update.message.reply_text(f"🔍 {text} analiz ediliyor, lütfen bekleyin...")
@@ -789,11 +824,13 @@ async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id not in CHAT_IDS: return
+    
     keyboard = [
         [InlineKeyboardButton("🔄 Anında Tarama", callback_data="btn_tara")],
         [InlineKeyboardButton("📋 Açık Pozisyonlar", callback_data="btn_pozlar"), InlineKeyboardButton("📊 Piyasa Özeti", callback_data="btn_ozet")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
+    
     msg = (
         "✅ <b>Sistem çalışıyor (Vadeli 1!).</b>\n\n"
         "📌 <b>Kullanılabilir Komutlar:</b>\n"
@@ -835,6 +872,7 @@ async def cmd_tara(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     task = asyncio.create_task(run_manual_scan()); background_tasks.add(task); task.add_done_callback(background_tasks.discard)
 
 async def cmd_akd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/akd ASELS -> hissenin AKD tablosunu kurum KODLARIYLA gösterir (BofA kodunu bulmak için)."""
     if update.effective_chat.id not in CHAT_IDS: return
     if not ctx.args: await update.message.reply_text("Kullanım: <code>/akd ASELS</code>", parse_mode="HTML"); return
     sym = ctx.args[0].upper().replace("1!", "")
@@ -966,6 +1004,7 @@ FEEDS = [
 USE_GOOGLE_NEWS = True
 GOOGLE_QUERIES = ["Erdoğan borsa OR faiz OR piyasa OR yatırımcı", "Mehmet Şimşek faiz OR borsa OR piyasa OR para politikası", "SPK Başkanı borsa OR hisse OR fon", "CHP OR AK Parti dava borsa OR piyasa", "Trump OR ABD başkanı Erdoğan OR Türkiye OR F-35", "Trump İran OR Hürmüz"]
 
+# YENİ: Yabancı liderler ve Trump eklendi
 ENTITIES = [
     ("Erdoğan", r"erdoğan|cumhurbaşkanı(?! yardımcısı)"),
     ("Şimşek", r"mehmet şimşek|bakan şimşek|hazine ve maliye bakanı"),
@@ -976,6 +1015,7 @@ ENTITIES = [
     ("ABD Başkanı", r"trump|abd başkanı|biden|harris"),
     ("Yabancı Lider", r"putin|macron|merkel|şi cinping|ab lideri|başbakan")
 ]
+# YENİ: F-35, Türkiye, İran, Hürmüz eklendi
 KEYWORDS = [
     ("SPK", r"\bspk\b"), ("borsa", r"\bborsa\w{0,6}"), ("BIST", r"\bbist\b"), ("para politikası", r"para politika\w*"),
     ("faiz", r"\bfaiz\w{0,5}"), ("yatırımcı", r"\byatırımc\w{0,6}"), ("piyasa", r"\bpiyasa\w{0,6}"),
@@ -1032,6 +1072,7 @@ def match_item(item):
     ents = [name for name, pat in ENTITIES if re.search(pat, text)]
     kws = [name for name, pat in KEYWORDS if re.search(pat, text)]
     return ents, kws
+# YENİ: Akıllı Tekilleştirme (Sadece kelime sırasına bakmaz, aynı haberi farklı sitelerden gelse bile yakalar)
 def _norm_title_hash(title: str) -> str:
     t = re.sub(r"[^\w]+", " ", tr_lower(title)).strip()
     stopwords = {"ve", "ile", "bir", "bu", "da", "de", "için", "olan", "sonra", "kadar", "daha", "en", "çok", "az", "ama", "fakat", "veya", "ya", "ki", "mi", "mı", "mu", "mü", "the", "and", "to", "of", "in", "on", "at", "for", "a", "an", "is", "are", "was", "were", "be", "been"}
@@ -1144,7 +1185,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.add_job(task_haber, CronTrigger(hour="8-23", minute="*/10", timezone=TIMEZONE))
-    sched.add_job(akd_watch, CronTrigger(day_of_week="mon-fri", hour="10-17", minute="5-55/30", timezone=TIMEZONE))
+    sched.add_job(akd_watch, CronTrigger(day_of_week="mon-fri", hour="10-17", minute=f"3-58/{AKD_WATCH_MINUTES}", timezone=TIMEZONE))
     
     sched.start()
     logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo + Gelişmiş Haber + AKD (BofA izleme) modülü entegre edildi.")
