@@ -3,13 +3,9 @@ import asyncio
 import threading
 import logging
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from datetime import datetime, time as dt_time, timedelta, timezone
+from datetime import datetime, time as dt_time
 import time as time_module
 from concurrent.futures import ThreadPoolExecutor
-import re, html, hashlib
-import urllib.request, urllib.parse
-import xml.etree.ElementTree as ET
-from email.utils import parsedate_to_datetime
 
 import pandas as pd
 import borsapy as bp
@@ -483,7 +479,7 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                         last_result_msg = f"⚠️ <b>TREND HENÜZ BAŞLAMADI:</b> Önceki işlem SL oldu."
                 
                 if trk.get("history") and trk["history"][-1]["result"] == "TP":
-                    highlight_banner = f"🟢🟢🟢 <b>{trk['count']}. {direction} SİNYALİ — ÖNCEKİ İŞLEM TP OLDU, TREND DEVAM EDİYOR!</b> 🟢🟢🟢"
+                    highlight_banner = f"🤑🤑🟢🟢🟢 <b>{trk['count']}. {direction} SİNYALİ — ÖNCEKİ İŞLEM TP OLDU, TREND DEVAM EDİYOR!</b> 🟢🟢🟢🤑🤑"
                 # Fibo Uyarısını çek
                 fibo_alert = await get_nearest_weekly_fibo_alert(sym, entry, direction)
                 
@@ -570,30 +566,53 @@ async def generate_market_summary(session_name):
         await send_all(msg)
     except Exception as e: logger.error(f"Özet fonksiyonu hatası: {e}")
 
-def build_positions_text():
+def build_positions_chunks():
     if not KOSAN_AT_TRADES and not TREND_TRACKERS:
-        return "📭 Açık pozisyon bulunmuyor."
+        return ["📭 Açık pozisyon bulunmuyor."]
     
-    lines = ["📋 <b>AÇIK POZİSYONLAR</b>\n"]
+    chunks = []
+    current_chunk = "📋 <b>AÇIK POZİSYONLAR</b>\n\n"
     
     if KOSAN_AT_TRADES:
-        lines.append("🐎 <b>Koşan At (TP/SL'li):</b>")
+        current_chunk += "🐎 <b>Koşan At (TP/SL'li):</b>\n"
         for sym, pos in list(KOSAN_AT_TRADES.items()):
             cur_p = LATEST_PRICES.get(sym, pos["avg_cost"]); is_long = pos["direction"] == "LONG"
             pnl_pct = ((cur_p - pos["avg_cost"]) / pos["avg_cost"]) * 100.0 * (1.0 if is_long else -1.0)
             icon = "🟢" if pnl_pct >= 0 else "🔴"
-            lines.append(f"{icon} <b>{sym}</b> | <b>{pos['direction']}</b>\n   • Maliyet: <code>{pos['avg_cost']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | K/Z: <b>%{pnl_pct:+.2f}</b>\n   • SL: <code>{pos['sl']:.2f}</code> | TP: <code>%{pos['tp_pct']:.1f}</code> ({pos['tp']:.2f})")
-        lines.append("")
+            pos_text = f"{icon} <b>{sym}</b> | <b>{pos['direction']}</b>\n   • Maliyet: <code>{pos['avg_cost']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | K/Z: <b>%{pnl_pct:+.2f}</b>\n   • SL: <code>{pos['sl']:.2f}</code> | TP: <code>%{pos['tp_pct']:.1f}</code> ({pos['tp']:.2f})\n\n"
+            
+            # 3500 karakter sınırına yaklaşırsa yeni mesaja geç
+            if len(current_chunk) + len(pos_text) > 3500:
+                chunks.append(current_chunk.strip())
+                current_chunk = "📋 <b>AÇIK POZİSYONLAR (Devam)</b>\n\n" + pos_text
+            else:
+                current_chunk += pos_text
+        current_chunk += "\n"
         
     if TREND_TRACKERS:
-        lines.append("📈 <b>Trend Takip (Ters Sinyale Kadar):</b>")
+        trend_header = "📈 <b>Trend Takip (Ters Sinyale Kadar):</b>\n"
+        if len(current_chunk) + len(trend_header) > 3500:
+            chunks.append(current_chunk.strip())
+            current_chunk = "📋 <b>AÇIK POZİSYONLAR (Devam)</b>\n\n" + trend_header
+        else:
+            current_chunk += trend_header
+
         for sym, trk in list(TREND_TRACKERS.items()):
             cur_p = LATEST_PRICES.get(sym, trk["entry"]); is_long = trk["direction"] == "LONG"
             pnl_pct = ((cur_p - trk["entry"]) / trk["entry"]) * 100.0 * (1.0 if is_long else -1.0)
             icon = "🟢" if pnl_pct >= 0 else "🔴"
-            lines.append(f"{icon} <b>{sym}</b> | <b>{trk['direction']} #{trk['count']}</b>\n   • İlk Giriş: <code>{trk['entry']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | Toplam Kâr: <b>%{pnl_pct:+.2f}</b>")
+            pos_text = f"{icon} <b>{sym}</b> | <b>{trk['direction']} #{trk['count']}</b>\n   • İlk Giriş: <code>{trk['entry']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | Toplam Kâr: <b>%{pnl_pct:+.2f}</b>\n\n"
             
-    return "\n\n".join(lines).strip()
+            if len(current_chunk) + len(pos_text) > 3500:
+                chunks.append(current_chunk.strip())
+                current_chunk = "📋 <b>AÇIK POZİSYONLAR (Devam)</b>\n\n" + pos_text
+            else:
+                current_chunk += pos_text
+
+    if current_chunk.strip():
+        chunks.append(current_chunk.strip())
+        
+    return chunks
 
 async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id not in CHAT_IDS: return
@@ -662,12 +681,10 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_pozlar(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id not in CHAT_IDS: return
-    if not KOSAN_AT_TRADES and not TREND_TRACKERS:
-        await update.message.reply_text("📭 Açık pozisyon bulunmuyor.")
-        return
     try:
-        text = build_positions_text()
-        await update.message.reply_text(text, parse_mode="HTML")
+        chunks = build_positions_chunks()
+        for chunk in chunks:
+            await update.message.reply_text(chunk, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Pozlar çekilirken eşzamanlılık hatası: {e}")
         await update.message.reply_text("⚠️ Pozisyonlar listelenirken anlık bir yoğunluk oluştu, lütfen tekrar deneyin.")
@@ -701,8 +718,9 @@ async def button_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         task = asyncio.create_task(run_manual_scan()); background_tasks.add(task); task.add_done_callback(background_tasks.discard)
     elif query.data == "btn_pozlar":
         try:
-            text = build_positions_text()
-            await query.message.reply_text(text, parse_mode="HTML")
+            chunks = build_positions_chunks()
+            for chunk in chunks:
+                await query.message.reply_text(chunk, parse_mode="HTML")
         except Exception as e:
             logger.error(f"Buton pozlar hatası: {e}")
             await query.message.reply_text("⚠️ Pozisyonlar listelenirken anlık bir yoğunluk oluştu, lütfen tekrar deneyin.")
@@ -785,147 +803,8 @@ async def market_open_scan():
     await send_all("🟢 09:50 - Çalışmaya hazır, borsanın açılması bekleniyor...")
     await send_all("Sistem her zaman senin için çalışıyor, kazanmak istiyorsan sadece sistemle kal... MZB 😉")
 
-# ==========================================
-# HABER MODÜLÜ
-# ==========================================
-SEEN_FILE = os.path.join(DATA_DIR, "haber_seen.json")
-MAX_PER_RUN = 5; MAX_AGE_HOURS = 6; SUMMARY_SENTENCES = 3; SUMMARY_MAX_CHARS = 320; SEEN_KEEP = 3000
-
-FEEDS = [
-    ("AA Güncel",  "https://www.aa.com.tr/tr/rss/default?cat=guncel"),
-    ("AA Ekonomi", "https://www.aa.com.tr/tr/rss/default?cat=ekonomi"),
-]
-USE_GOOGLE_NEWS = True
-GOOGLE_QUERIES = ["Erdoğan borsa OR faiz OR piyasa OR yatırımcı", "Mehmet Şimşek faiz OR borsa OR piyasa OR para politikası", "SPK Başkanı borsa OR hisse OR fon", "CHP OR AK Parti dava borsa OR piyasa", "Trump OR ABD başkanı Erdoğan OR Türkiye OR F-35", "Trump İran OR Hürmüz"]
-
-# YENİ: Yabancı liderler ve Trump eklendi
-ENTITIES = [
-    ("Erdoğan", r"erdoğan|cumhurbaşkanı(?! yardımcısı)"),
-    ("Şimşek", r"mehmet şimşek|bakan şimşek|hazine ve maliye bakanı"),
-    ("SPK Başkanı", r"spk başkan\w*|sermaye piyasası kurulu başkan\w*"),
-    ("Merkez Bankası", r"merkez bankası başkan\w*|tcmb başkan\w*"),
-    ("Devlet yetkilisi", r"\bbakan\b|\bbakanı\b|cumhurbaşkanı yardımcısı|\bbakanlığı\b"),
-    ("Parti davası", r"(chp|ak parti|mhp|dem parti|iyi parti|siyasi parti)\w*.{0,60}dava|dava.{0,60}(chp|ak parti|mhp|dem parti|iyi parti|siyasi parti)|mutlak butlan|kapatma davası|kurultay davası"),
-    ("ABD Başkanı", r"trump|abd başkanı|biden|harris"),
-    ("Yabancı Lider", r"putin|macron|merkel|şi cinping|ab lideri|başbakan")
-]
-# YENİ: F-35, Türkiye, İran, Hürmüz eklendi
-KEYWORDS = [
-    ("SPK", r"\bspk\b"), ("borsa", r"\bborsa\w{0,6}"), ("BIST", r"\bbist\b"), ("para politikası", r"para politika\w*"),
-    ("faiz", r"\bfaiz\w{0,5}"), ("yatırımcı", r"\byatırımc\w{0,6}"), ("piyasa", r"\bpiyasa\w{0,6}"),
-    ("hisse", r"\bhisse\w{0,6}"), ("fon", r"\bfon(?:u|lar\w*|un\w*)?\b"), ("sermaye piyasası", r"sermaye piyasası"),
-    ("Türkiye/Erdoğan", r"erdoğan|türkiye|cumhurbaşkanı erdoğan"),
-    ("F-35", r"f-35|f35"),
-    ("İran", r"iran"),
-    ("Hürmüz", r"hürmüz|hormuz")
-]
-
-def tr_lower(s: str) -> str: return s.replace("İ", "i").replace("I", "ı").lower()
-def _http_get(url: str, timeout: int = 12) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; BorsaBot/1.0)"})
-    with urllib.request.urlopen(req, timeout=timeout) as r: return r.read()
-def _strip_html(s: str) -> str:
-    s = html.unescape(s or ""); s = re.sub(r"<[^>]+>", " ", s); s = html.unescape(s)
-    return re.sub(r"\s+", " ", s).strip()
-def _summary(text: str, title: str) -> str:
-    text = _strip_html(text)
-    if not text: return ""
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    out, total = [], 0
-    for sent in sentences:
-        sent = sent.strip()
-        if not sent or sent.lower() == title.strip().lower(): continue
-        if total + len(sent) > SUMMARY_MAX_CHARS and out: break
-        out.append(sent); total += len(sent)
-        if len(out) >= SUMMARY_SENTENCES: break
-    res = " ".join(out)
-    return res[:SUMMARY_MAX_CHARS - 1] + "…" if len(res) > SUMMARY_MAX_CHARS else res
-def _parse_rss(xml_bytes: bytes, label: str, is_google: bool = False):
-    root = ET.fromstring(xml_bytes); items = []
-    for it in root.iter("item"):
-        title = _strip_html(it.findtext("title") or ""); link = (it.findtext("link") or "").strip()
-        if not title or not link: continue
-        src = label; src_el = it.find("source")
-        if is_google and src_el is not None and (src_el.text or "").strip():
-            src = src_el.text.strip(); title = re.sub(r"\s+-\s+" + re.escape(src) + r"\s*$", "", title)
-        pub = None; pd_txt = it.findtext("pubDate")
-        if pd_txt:
-            try:
-                pub = parsedate_to_datetime(pd_txt)
-                if pub.tzinfo is None: pub = pub.replace(tzinfo=timezone.utc)
-            except Exception: pub = None
-        desc = "" if is_google else (it.findtext("description") or "")
-        items.append({"title": title, "link": link, "desc": desc, "pub": pub, "source": src, "is_google": is_google})
-    return items
-def _fetch_feed(label: str, url: str, is_google: bool = False):
-    try: return _parse_rss(_http_get(url), label, is_google)
-    except Exception as e:
-        logger.warning(f"Haber kaynağı okunamadı ({label}): {e}"); return []
-def match_item(item):
-    text = tr_lower(item["title"] + " " + _strip_html(item["desc"]))
-    ents = [name for name, pat in ENTITIES if re.search(pat, text)]
-    kws = [name for name, pat in KEYWORDS if re.search(pat, text)]
-    return ents, kws
-# YENİ: Akıllı Tekilleştirme (Sadece kelime sırasına bakmaz, aynı haberi farklı sitelerden gelse bile yakalar)
-def _norm_title_hash(title: str) -> str:
-    t = re.sub(r"[^\w]+", " ", tr_lower(title)).strip()
-    stopwords = {"ve", "ile", "bir", "bu", "da", "de", "için", "olan", "sonra", "kadar", "daha", "en", "çok", "az", "ama", "fakat", "veya", "ya", "ki", "mi", "mı", "mu", "mü", "the", "and", "to", "of", "in", "on", "at", "for", "a", "an", "is", "are", "was", "were", "be", "been"}
-    words = [w for w in t.split() if w not in stopwords and len(w) > 2]
-    words.sort()
-    sig = " ".join(words[:6])
-    if not sig: sig = t
-    return "t:" + hashlib.md5(sig.encode("utf-8")).hexdigest()
-def _load_seen():
-    if not os.path.exists(SEEN_FILE): return None
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as f: return list(json.load(f).get("seen", []))
-    except Exception: return []
-def _save_seen(seen_list):
-    try:
-        with open(SEEN_FILE + ".tmp", "w", encoding="utf-8") as f: json.dump({"seen": seen_list[-SEEN_KEEP:]}, f, ensure_ascii=False)
-        os.replace(SEEN_FILE + ".tmp", SEEN_FILE)
-    except Exception as e: logger.error(f"Haber kayıt hatası: {e}")
-def build_message(item, ents, kws):
-    esc = lambda s: html.escape(s, quote=False)
-    summ = _summary(item["desc"], item["title"])
-    lines = [f"📰 <b>HABER</b> | {esc(item['source'])}", f"<b>{esc(item['title'])}</b>"]
-    if summ: lines.append(esc(summ))
-    lines.append(f"🏷 {esc(', '.join(ents))} • {esc(', '.join(kws))}")
-    lines.append(f"🔗 <a href=\"{html.escape(item['link'], quote=True)}\">Habere git</a>")
-    return "\n".join(lines)
-
-async def haber_tara(send_fn):
-    try:
-        sources = [(l, u, False) for l, u in FEEDS]
-        if USE_GOOGLE_NEWS:
-            for q in GOOGLE_QUERIES:
-                url = "https://news.google.com/rss/search?q=" + urllib.parse.quote_plus(q + " when:1d") + "&hl=tr&gl=TR&ceid=TR:tr"
-                sources.append(("Google Haberler", url, True))
-        results = await asyncio.gather(*[asyncio.to_thread(_fetch_feed, l, u, g) for l, u, g in sources])
-        seen_list = _load_seen(); first_run = seen_list is None
-        seen_list = seen_list or []; seen = set(seen_list)
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=MAX_AGE_HOURS)
-        all_items = [i for r in results for i in r]
-        all_items.sort(key=lambda i: i["pub"] or datetime.now(timezone.utc), reverse=True)
-        sent = 0; new_marks = []
-        for it in all_items:
-            keys = [it["link"], _norm_title_hash(it["title"])]
-            if any(k in seen for k in keys): continue
-            if first_run: new_marks += keys; seen.update(keys); continue
-            if it["pub"] and it["pub"] < cutoff: new_marks += keys; seen.update(keys); continue
-            ents, kws = match_item(it)
-            if not (ents and kws): new_marks += keys; seen.update(keys); continue
-            if sent >= MAX_PER_RUN: continue
-            await send_fn(build_message(it, ents, kws))
-            sent += 1; new_marks += keys; seen.update(keys)
-        if new_marks or first_run: _save_seen(seen_list + new_marks)
-        if first_run: logger.info(f"📰 Haber modülü ilk çalıştırma: {len(new_marks)//2} mevcut haber sessizce işaretlendi.")
-        elif sent: logger.info(f"📰 {sent} haber gönderildi.")
-    except Exception as e: logger.error(f"Haber tarama hatası: {e}")
-
 async def task_morning_summary(): await generate_market_summary("Sabah")
 async def task_afternoon_summary(): await generate_market_summary("Öğleden Sonra")
-async def task_haber(): await haber_tara(send_all)
 
 async def post_init(application: Application) -> None:
     commands = [
@@ -976,10 +855,8 @@ async def main():
     sched.add_job(task_morning_summary, CronTrigger(day_of_week="mon-fri", hour=14, minute=15, timezone=TIMEZONE))
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
-    sched.add_job(task_haber, CronTrigger(hour="8-23", minute="*/10", timezone=TIMEZONE))
-    
     sched.start()
-    logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo + Gelişmiş Haber modülü entegre edildi.")
+    logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo modülü entegre edildi.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
