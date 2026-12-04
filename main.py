@@ -74,6 +74,9 @@ RED_LIST = ["EREGL1!", "SASA1!", "SAHOL1!", "AEFES1!", "AKBNK1!", "TAVHL1!", "GA
 ALL_SYMBOLS = WHITE_LIST + RED_LIST
 BIST_STOCKS = [s for s in ALL_SYMBOLS if not s.startswith("XU")]
 
+# Bankacılık sektörü (XBANK filtresi için)
+BANK_STOCKS = ["GARAN1!", "YKBNK1!", "AKBNK1!", "ISCTR1!", "VAKBN1!", "HALKB1!"]
+
 SECTORS = {"🏦 Bankacılık": ["GARAN", "YKBNK", "AKBNK", "ISCTR", "VAKBN", "HALKB"], "🏢 Holdingler": ["SAHOL", "KCHOL", "ALARK", "DOHOL"], "✈️ Havacılık": ["THYAO", "PGSUS", "TAVHL"], "⚡ Enerji": ["TUPRS", "AKSEN", "ENJSA", "ASTOR"], "🔩 Demir-Çelik & Metal": ["EREGL", "KRDMD", "BRSAN", "TRMET", "TRALT"], "🚗 Otomotiv": ["TOASO", "FROTO", "DOAS"], "🧪 Kimya": ["PETKM", "SASA", "GUBRF"], "🛒 Perakende": ["BIMAS", "MGROS", "SOKM"], "🏗️ İnşaat & Çimento": ["ENKAI", "TKFEN", "CIMSA", "OYAKC"], "📡 Telekomünikasyon": ["TCELL", "TTKOM"], "🛡️ Savunma": ["ASELS"], "🥤 Gıda & İçecek": ["AEFES", "ULKER"], "📺 Beyaz Eşya": ["ARCLK", "VESTL"], "🪟 Cam": ["SISE"], "🏘️ GYO": ["EKGYO"]}
 
 # ==========================================
@@ -81,7 +84,10 @@ SECTORS = {"🏦 Bankacılık": ["GARAN", "YKBNK", "AKBNK", "ISCTR", "VAKBN", "H
 # ==========================================
 TF_MINUTES = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080}
 KOSAN_RSI_PERIOD = 8; KOSAN_LONG_LEVEL = 75; KOSAN_SHORT_LEVEL = 35
-SL_PCT = 1.5; WHITE_BASE_TP_PCT = 2.5; RED_BASE_TP_PCT = 1.5
+# YENİ: Optimizasyon sonrası parametreler
+SL_PCT = 2.0; WHITE_BASE_TP_PCT = 3.0; RED_BASE_TP_PCT = 2.0
+TREND_RSI_LONG_MIN = 55; TREND_RSI_SHORT_MAX = 45
+INDEX_RSI_LONG_MIN = 50; INDEX_RSI_SHORT_MAX = 50
 WHITE_ZB_TP_PCT = 4.0; RED_ZB_TP_PCT = 3.0; ZB_LOOKBACK = 18; ZB_ORDER = 2; MAX_SIGNAL_LAG_MIN = 30
 
 WHITE_PRIME_ALLOC = 100_000.0; WHITE_EARLY_ALLOC = 50_000.0; WHITE_OFF_ALLOC = 75_000.0
@@ -92,8 +98,8 @@ MARKET_OPEN_MSG_TIME = dt_time(9, 50); EARLY_WINDOW_START = dt_time(10, 0); EARL
 KOSAN_AT_TRADES = {}; KOSAN_LAST_SIGNAL = {}
 TREND_TRACKERS = {}
 LATEST_PRICES = {}
-KOSAN_DAILY_STATS = {"date": "", "signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0}
-KOSAN_WEEKLY_STATS = {"week_key": "", "signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0}
+KOSAN_DAILY_STATS = {"date": "", "signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0}
+KOSAN_WEEKLY_STATS = {"week_key": "", "signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0}
 STATE_LOCK = asyncio.Lock(); is_scanning = False; background_tasks = set()
 DATA_CACHE = {}; CACHE_TTL = 60; EXECUTOR = ThreadPoolExecutor(max_workers=20); FETCH_SEM = asyncio.Semaphore(4)
 
@@ -140,7 +146,6 @@ async def get_nearest_weekly_fibo_alert(sym, current_price, direction):
         pp = (prev_w['high'] + prev_w['low'] + prev_w['close']) / 3
         rng = prev_w['high'] - prev_w['low']
         
-        # Sadece 0.5 ve 0.618 seviyelerine odaklanıyoruz
         target_levels = [0.5, 0.618]
         fib_prices = []
         for lvl in target_levels:
@@ -149,11 +154,10 @@ async def get_nearest_weekly_fibo_alert(sym, current_price, direction):
             fib_prices.append({"name": f"0.618 Destek", "price": pp - (rng * lvl), "type": "SUP"})
             fib_prices.append({"name": f"0.618 Direnç", "price": pp + (rng * lvl), "type": "RES"})
             
-        # Fiyata %0.5'ten daha yakın olan seviyeleri bul
         alerts = []
         for f in fib_prices:
             dist_pct = abs(current_price - f["price"]) / current_price * 100
-            if dist_pct < 0.5: # %0.5 yakınlık toleransı
+            if dist_pct < 0.5:
                 if direction == "LONG" and f["type"] == "SUP":
                     alerts.append(f"🎯 <b>FİBO UYARISI:</b> {f['name']} ({f['price']:.2f}) çok yakın! Tepki alımı gelebilir.")
                 elif direction == "SHORT" and f["type"] == "RES":
@@ -278,10 +282,10 @@ def record_exit(reason, tp_pct=0.0):
             if abs(tp_pct - 4.0) < 1e-6: st["tp_4"] += 1
             elif abs(tp_pct - 3.0) < 1e-6: st["tp_3"] += 1
             elif abs(tp_pct - 2.5) < 1e-6: st["tp_2_5"] += 1
+            elif abs(tp_pct - 2.0) < 1e-6: st["tp_2_0"] += 1
             elif abs(tp_pct - 1.5) < 1e-6: st["tp_1_5"] += 1
 
 def _trend_record_close(sym, trade, exit_price, pnl, result):
-    """Kapanan işlemi trend takibinin geçmişine yazar (2. aynı yönlü sinyalde TP vurgusu için)."""
     trk = TREND_TRACKERS.get(sym)
     if not trk or trk.get("direction") != trade["direction"]: return
     trk.setdefault("history", []).append({"dir": trade["direction"], "entry": float(trade["avg_cost"]), "exit": float(exit_price), "pnl": float(pnl), "result": result})
@@ -321,18 +325,40 @@ def check_zeki_bey_series(rsi_series, idx, direction, lookback=18, order=2):
             if prev_val >= proj_prev and curr_val < proj_curr: return True
     return False
 
-async def track_kosan(sym, df5, df_1h):
+async def track_kosan(sym, df5, df_1h, df_spot=None):
     trade = KOSAN_AT_TRADES[sym]; long = trade["direction"] == "LONG"; ids = trade.get("msg_ids")
+    
+    # Spot verisi varsa df5 ile birleştir (SL tetikleme için)
+    df5 = df5.copy()
+    if df_spot is not None and not df_spot.empty:
+        try:
+            df_spot_renamed = df_spot[['low', 'high']].rename(columns={'low': 'spot_low', 'high': 'spot_high'})
+            df5 = pd.merge_asof(df5.sort_index(), df_spot_renamed.sort_index(), left_index=True, right_index=True, direction='backward')
+            if 'spot_low' not in df5.columns or df5['spot_low'].isna().all():
+                df5['spot_low'] = df5['low']; df5['spot_high'] = df5['high']
+            else:
+                df5['spot_low'] = df5['spot_low'].fillna(df5['low'])
+                df5['spot_high'] = df5['spot_high'].fillna(df5['high'])
+        except Exception as e:
+            logger.warning(f"Spot merge hatası ({sym}): {e}")
+            df5['spot_low'] = df5['low']; df5['spot_high'] = df5['high']
+    else:
+        df5['spot_low'] = df5['low']; df5['spot_high'] = df5['high']
+    
     new = df5[df5.index > trade["last_bar"]]; closed = False; changed = False
     
     for ts, bar in new.iterrows():
-        hi, lo, op = float(bar['high']), float(bar['low']), float(bar['open']); trade["last_bar"] = ts; changed = True
-        sl_hit = lo <= trade["sl"] if long else hi >= trade["sl"]
+        hi, lo, op = float(bar['high']), float(bar['low']), float(bar['open'])
+        spot_hi = float(bar['spot_high']); spot_lo = float(bar['spot_low'])
+        trade["last_bar"] = ts; changed = True
+        
+        # SL tetikleme: SPOT fiyattan
+        sl_hit = spot_lo <= trade["sl"] if long else spot_hi >= trade["sl"]
         if sl_hit:
             exit_p = min(op, trade["sl"]) if long else max(op, trade["sl"])
             pnl = (exit_p - trade["avg_cost"]) / trade["avg_cost"] * 100 * (1 if long else -1)
             gap_txt = " (gap ile açılıştan)" if exit_p != trade["sl"] else ""
-            reason = f"🛑 <b>STOP OLDU</b> ({exit_p:,.2f}){gap_txt}"; closed = True; exit_price = exit_p; break
+            reason = f"🛑 <b>STOP OLDU</b> (Spot SL: {exit_p:,.2f}){gap_txt}"; closed = True; exit_price = exit_p; break
             
         if trade["status"] == "WAITING_2ND":
             ema = float(bar['ema50'])
@@ -352,14 +378,15 @@ async def track_kosan(sym, df5, df_1h):
                        f"Fiyat 5M EMA 50'ye ({ema:,.2f}) değdi.\n\n"
                        f"💰 <b>Toplam Tutar:</b> {trade['allocated_tl']:,.0f} TL\n"
                        f"💰 <b>Yeni Ortalama Maliyet:</b> {trade['avg_cost']:,.2f}\n"
-                       f"🛑 <b>Yeni Stop (SL %{SL_PCT}):</b> {trade['sl']:,.2f}\n"
-                       f"🎯 <b>Yeni TP (%{trade['tp_pct']}):</b> {trade['tp']:,.2f}")
+                       f"🛑 <b>Yeni Stop (SL %{SL_PCT}, Spot):</b> {trade['sl']:,.2f}\n"
+                       f"🎯 <b>Yeni TP (%{trade['tp_pct']}, Vadeli):</b> {trade['tp']:,.2f}")
                 await send_all(msg, ids); continue
                 
+        # TP tetikleme: VADELI fiyattan
         tp_hit = hi >= trade["tp"] if long else lo <= trade["tp"]
         if tp_hit:
             pnl = (trade["tp"] - trade["avg_cost"]) / trade["avg_cost"] * 100 * (1 if long else -1)
-            reason = f"🎯 <b>TP VURULDU (TAM KÂR)</b> ({trade['tp']:,.2f})"; closed = True; exit_price = trade["tp"]; break
+            reason = f"🎯 <b>TP VURULDU (TAM KÂR)</b> (Vadeli TP: {trade['tp']:,.2f})"; closed = True; exit_price = trade["tp"]; break
             
     if closed:
         msg = (f"🚨 <b>{sym} İŞLEM KAPANDI</b> 🚨\n{reason}\n📊 <b>K/Z (ort. maliyete göre):</b> %{pnl:+.2f}\n🔎 <b>Tarama:</b> {scan_txt()} | <b>Tetikleyen 5M mum:</b> {bar_txt(ts, '5m')}\nYeni sinyaller aranıyor.")
@@ -377,10 +404,9 @@ async def track_kosan(sym, df5, df_1h):
                     await send_all(msg, ids)
                     save_trades()
                     
-                    
     if changed: save_trades()
 
-async def check_kosan_at(sym, xu_trend, df_1h_raw):
+async def check_kosan_at(sym, xu_trend, xu_rsi, xbank_trend, xbank_rsi, xbank_ok, df_1h_raw):
     try:
         has_trade = sym in KOSAN_AT_TRADES
         df_5m = await fetch_ohlc_async(sym, "5m", limit=500 if has_trade else 150)
@@ -390,7 +416,11 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
         
         if has_trade:
             LATEST_PRICES[sym] = float(df_5m['close'].iloc[-1])
-            await track_kosan(sym, df_5m, df_1h_raw); return
+            # SPOT verisi SADECE açık pozisyon için çekilir
+            spot_sym = sym.replace("1!", "")
+            df_spot = await fetch_ohlc_async(spot_sym, "5m", limit=500)
+            df_spot = closed_only(df_spot, "5m")
+            await track_kosan(sym, df_5m, df_1h_raw, df_spot); return
             
         if df_1h_raw is None or len(df_1h_raw) < 20: return
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
@@ -416,8 +446,18 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
         if not can_enter_now(now_t): return
         curr, prev = df.iloc[-1], df.iloc[-2]
         
-        long_cond = (prev['rsi'] <= KOSAN_LONG_LEVEL and curr['rsi'] > KOSAN_LONG_LEVEL and curr['close'] > curr['ema50'] and curr['rsi_1h'] > 50 and xu_trend == 1)
-        short_cond = (prev['rsi'] >= KOSAN_SHORT_LEVEL and curr['rsi'] < KOSAN_SHORT_LEVEL and curr['close'] < curr['ema50'] and curr['rsi_1h'] < 50 and xu_trend == -1)
+        # Banka ise XBANK (varsa), değilse XU030
+        is_bank = sym in BANK_STOCKS
+        if is_bank and xbank_ok:
+            idx_trend = xbank_trend; idx_rsi = xbank_rsi; idx_name = "XBANK"
+        else:
+            idx_trend = xu_trend; idx_rsi = xu_rsi; idx_name = "XU030"
+        
+        # YENİ SİNYAL KOŞULLARI: RSI 55/45 + Endeks RSI onayı
+        long_cond = (prev['rsi'] <= KOSAN_LONG_LEVEL and curr['rsi'] > KOSAN_LONG_LEVEL and curr['close'] > curr['ema50'] 
+                     and curr['rsi_1h'] > TREND_RSI_LONG_MIN and idx_trend == 1 and idx_rsi > INDEX_RSI_LONG_MIN)
+        short_cond = (prev['rsi'] >= KOSAN_SHORT_LEVEL and curr['rsi'] < KOSAN_SHORT_LEVEL and curr['close'] < curr['ema50'] 
+                      and curr['rsi_1h'] < TREND_RSI_SHORT_MAX and idx_trend == -1 and idx_rsi < INDEX_RSI_SHORT_MAX)
         
         if not is_white(sym):
             long_cond = long_cond and (curr.get('rsi15_8', 0) > 60)
@@ -428,7 +468,7 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
         LATEST_PRICES[sym] = entry
         tp_pct = WHITE_BASE_TP_PCT if is_white(sym) else RED_BASE_TP_PCT
         alloc_tl, saat_etiket = get_alloc_and_label(sym, now_t); sl, tp = calc_sl_tp(entry, direction, tp_pct)
-        xu_text = "📈 <b>Yukarı</b>" if xu_trend == 1 else "📉 <b>Aşağı</b>"; dir_emoji = "📈" if long_cond else "📉"
+        idx_text = "📈 <b>Yukarı</b>" if idx_trend == 1 else "📉 <b>Aşağı</b>"; dir_emoji = "📈" if long_cond else "📉"
         
         msg = (f"🐎 <b>KOŞAN AT SİNYALİ ({direction}) - {sym} [5M]</b> 🐎\n"
                f"{badge(sym)} | <i>{saat_etiket}</i>\n"
@@ -436,11 +476,11 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                f"{dir_emoji} <b>Yön:</b> {direction}\n"
                f"📊 <b>1H RSI(14):</b> {curr['rsi_1h']:.1f} | <b>5M RSI(8):</b> {curr['rsi']:.1f}\n"
                + (f"⏱ <b>15M RSI(8):</b> {curr['rsi15_8']:.1f} (Red List Filtresi)\n" if not is_white(sym) else "")
-               + f"🌍 <b>Endeks (XU30):</b> {xu_text}\n\n"
+               + f"🌍 <b>{idx_name} RSI:</b> {idx_rsi:.1f} | Trend: {idx_text}\n\n"
                f"💰 <b>1. Giriş (Sinyal):</b> {entry:,.2f}\n"
                f"⏳ <b>2. Giriş Bekleniyor:</b> 5M EMA 50 ({curr['ema50']:,.2f})\n"
-               f"🛑 <b>İlk Stop (SL %{SL_PCT}):</b> {sl:,.2f}\n"
-               f"🎯 <b>TP (%{tp_pct}):</b> {tp:,.2f}\n\n"
+               f"🛑 <b>İlk Stop (SL %{SL_PCT}, Spot Tetikler):</b> {sl:,.2f}\n"
+               f"🎯 <b>TP (%{tp_pct}, Vadeli):</b> {tp:,.2f}\n\n"
                f"⏱ <b>Veri Gecikmesi:</b> {get_lag_emoji(lag_dk)} {lag_dk} dk\n"
                f"🔎 <b>Tarama:</b> {scan_txt()} | <b>Sinyal mumu (5M):</b> {bar_txt(bar_time, '5m')}")
         
@@ -451,8 +491,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
             if zb_signal:
                 msg += (f"\n\n🕵️‍♂️ <b>Zeki Bey Özel Sinyali!</b>\n1H RSI tepe/dip kırılımı gerçekleşti."); zeki_sent = True
         
-                
-        # --- AKILLI TREND TAKİP SİNYAL MANTIĞI ---
         trend_msg = ""; highlight_banner = ""
         if sym not in TREND_TRACKERS:
             TREND_TRACKERS[sym] = {"direction": direction, "count": 1, "entry": entry, "time": datetime.now(TIMEZONE), "history": []}
@@ -461,7 +499,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
             trk = TREND_TRACKERS[sym]
             if trk["direction"] == direction:
                 trk["count"] += 1
-                # Geçmişi kontrol et
                 history_str = ""
                 if "history" in trk and trk["history"]:
                     history_str = "\n\n📜 <b>Geçmiş İşlemler:</b>\n"
@@ -469,7 +506,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                         res_icon = "✅" if h["result"] == "TP" else "❌"
                         history_str += f"{res_icon} {h['dir']} Giriş: {h['entry']:.2f} | Çıkış: {h['exit']:.2f} (%{h['pnl']:+.2f})\n"
                 
-                # Son işlemin sonucuna göre akıllı yorum
                 last_result_msg = ""
                 if "history" in trk and trk["history"]:
                     last_trade = trk["history"][-1]
@@ -480,7 +516,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                 
                 if trk.get("history") and trk["history"][-1]["result"] == "TP":
                     highlight_banner = f"🤑🤑🟢🟢🟢 <b>{trk['count']}. {direction} SİNYALİ — ÖNCEKİ İŞLEM TP OLDU, TREND DEVAM EDİYOR!</b> 🟢🟢🟢🤑🤑"
-                # Fibo Uyarısını çek
                 fibo_alert = await get_nearest_weekly_fibo_alert(sym, entry, direction)
                 
                 trend_msg = f"\n\n➕ <b>TREND EKLEMESİ ({direction} #{trk['count']})</b>\n• İlk Giriş: {trk['entry']:,.2f} | Şu An: {entry:,.2f}\n• {last_result_msg}"
@@ -488,7 +523,6 @@ async def check_kosan_at(sym, xu_trend, df_1h_raw):
                 if fibo_alert: trend_msg += "\n" + fibo_alert
                 
             else:
-                # Yön değişti, geçmişi sıfırla
                 trend_msg = f"\n\n🔄 <b>TREND DÖNÜŞÜ ({trk['direction']} -> {direction})</b>\n• Yeni {direction} başlangıcı: {entry:,.2f}"
                 TREND_TRACKERS[sym] = {"direction": direction, "count": 1, "entry": entry, "time": datetime.now(TIMEZONE), "history": []}
         
@@ -579,9 +613,8 @@ def build_positions_chunks():
             cur_p = LATEST_PRICES.get(sym, pos["avg_cost"]); is_long = pos["direction"] == "LONG"
             pnl_pct = ((cur_p - pos["avg_cost"]) / pos["avg_cost"]) * 100.0 * (1.0 if is_long else -1.0)
             icon = "🟢" if pnl_pct >= 0 else "🔴"
-            pos_text = f"{icon} <b>{sym}</b> | <b>{pos['direction']}</b>\n   • Maliyet: <code>{pos['avg_cost']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | K/Z: <b>%{pnl_pct:+.2f}</b>\n   • SL: <code>{pos['sl']:.2f}</code> | TP: <code>%{pos['tp_pct']:.1f}</code> ({pos['tp']:.2f})\n\n"
+            pos_text = f"{icon} <b>{sym}</b> | <b>{pos['direction']}</b>\n   • Maliyet: <code>{pos['avg_cost']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | K/Z: <b>%{pnl_pct:+.2f}</b>\n   • SL: <code>{pos['sl']:.2f}</code> (Spot) | TP: <code>%{pos['tp_pct']:.1f}</code> ({pos['tp']:.2f}, Vadeli)\n\n"
             
-            # 3500 karakter sınırına yaklaşırsa yeni mesaja geç
             if len(current_chunk) + len(pos_text) > 3500:
                 chunks.append(current_chunk.strip())
                 current_chunk = "📋 <b>AÇIK POZİSYONLAR (Devam)</b>\n\n" + pos_text
@@ -637,7 +670,7 @@ async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             msg += f"\n⚓ <b>30 Dakikalık (30M)</b>\n• EMA 50: {ema50_30m:,.2f}\n"
         if text in KOSAN_AT_TRADES:
             t = KOSAN_AT_TRADES[text]
-            msg += (f"\n🐎 <b>Açık Koşan At ({t['direction']})</b>\n• Ort. maliyet: {t['avg_cost']:,.2f}\n• SL: {t['sl']:,.2f} | TP: {t['tp']:,.2f}\n")
+            msg += (f"\n🐎 <b>Açık Koşan At ({t['direction']})</b>\n• Ort. maliyet: {t['avg_cost']:,.2f}\n• SL (Spot): {t['sl']:,.2f} | TP (Vadeli): {t['tp']:,.2f}\n")
         if text in TREND_TRACKERS:
             t = TREND_TRACKERS[text]
             cur_p = LATEST_PRICES.get(text, t["entry"]); is_long = t["direction"] == "LONG"
@@ -651,13 +684,11 @@ async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.id not in CHAT_IDS: return
-    
     keyboard = [
         [InlineKeyboardButton("🔄 Anında Tarama", callback_data="btn_tara")],
         [InlineKeyboardButton("📋 Açık Pozisyonlar", callback_data="btn_pozlar"), InlineKeyboardButton("📊 Piyasa Özeti", callback_data="btn_ozet")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    
     msg = (
         "✅ <b>Sistem çalışıyor (Vadeli 1!).</b>\n\n"
         "📌 <b>Kullanılabilir Komutlar:</b>\n"
@@ -730,13 +761,13 @@ async def button_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await generate_market_summary(session_name)
 
 async def weekly_summary_and_cleanup():
-    msg = (f"🗓️ <b>HAFTALIK İŞLEM ÖZETİ</b>\n• Koşan At Tetiklenen Sinyal: <b>{KOSAN_WEEKLY_STATS['signals']}</b>\n• %4 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_4']}</b>\n• %3 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_3']}</b>\n• %2.5 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_2_5']}</b>\n• %1.5 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_1_5']}</b>\n• SL Sayısı: <b>{KOSAN_WEEKLY_STATS['sl']}</b>")
+    msg = (f"🗓️ <b>HAFTALIK İŞLEM ÖZETİ</b>\n• Koşan At Tetiklenen Sinyal: <b>{KOSAN_WEEKLY_STATS['signals']}</b>\n• %4 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_4']}</b>\n• %3 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_3']}</b>\n• %2.5 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_2_5']}</b>\n• %2 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_2_0']}</b>\n• %1.5 TP Sayısı: <b>{KOSAN_WEEKLY_STATS['tp_1_5']}</b>\n• SL Sayısı: <b>{KOSAN_WEEKLY_STATS['sl']}</b>")
     await send_all(msg)
     async with STATE_LOCK:
         KOSAN_AT_TRADES.clear(); KOSAN_LAST_SIGNAL.clear(); DATA_CACHE.clear()
         TREND_TRACKERS.clear()
-        KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
-        KOSAN_WEEKLY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
+        KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
+        KOSAN_WEEKLY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         save_trades()
     await send_all("🧹 <b>Haftalık Genel Temizlik Yapıldı</b>\nTüm pozisyonlar (Trend Takip Dahil) ve istatistikler sıfırlandı. Pazartesi yeni sinyallerle başlanacak.")
 
@@ -755,16 +786,33 @@ async def tick(force=False):
                 df = await fetch_ohlc_async(s, "1h", limit=150)
                 if df is not None: df_1h_cache[s] = df
                 return s
-        await asyncio.gather(*[fetch_1h(s) for s in ALL_SYMBOLS])
+        # XBANK de listede olacak (endeks için)
+        targets = list(ALL_SYMBOLS) + ["XBANK"]
+        await asyncio.gather(*[fetch_1h(s) for s in targets])
     except Exception as e: logger.error(f"1H toplu veri çekme hatası: {e}")
     try:
-        xu_trend = 0
+        # XU030 trend ve RSI
+        xu_trend = 0; xu_rsi = 50.0
         try:
             df_xu = df_1h_cache.get("XU030")
             if df_xu is not None and len(df_xu) > 50:
                 xu_ema50 = df_xu['close'].ewm(span=50, adjust=False).mean().iloc[-1]
                 xu_trend = 1 if df_xu['close'].iloc[-1] > xu_ema50 else -1
+                xu_rsi = float(get_rsi(df_xu['close'], 14).iloc[-1])
         except Exception as e: logger.error(f"XU030 endeks verisi çekilemedi: {e}")
+        
+        # XBANK trend ve RSI (fallback: XU030)
+        xbank_trend = xu_trend; xbank_rsi = xu_rsi; xbank_ok = False
+        try:
+            df_xb = df_1h_cache.get("XBANK")
+            if df_xb is not None and len(df_xb) > 50:
+                xb_ema50 = df_xb['close'].ewm(span=50, adjust=False).mean().iloc[-1]
+                xbank_trend = 1 if df_xb['close'].iloc[-1] > xb_ema50 else -1
+                xbank_rsi = float(get_rsi(df_xb['close'], 14).iloc[-1])
+                xbank_ok = True
+                logger.info(f"✅ XBANK: trend={xbank_trend} rsi={xbank_rsi:.1f}")
+        except Exception as e: 
+            logger.warning(f"⚠️ XBANK verisi çekilemedi, XU030 kullanılacak: {e}")
         
         async def run_kosan_branch():
             sem_kosan = asyncio.Semaphore(10)
@@ -773,7 +821,7 @@ async def tick(force=False):
                     try:
                         df_1h = df_1h_cache.get(sym)
                         if df_1h is None: return False
-                        await check_kosan_at(sym, xu_trend, df_1h); return True
+                        await check_kosan_at(sym, xu_trend, xu_rsi, xbank_trend, xbank_rsi, xbank_ok, df_1h); return True
                     except Exception as e: logger.error(f"Koşan At tarama hatası ({sym}): {e}"); return False
             return await asyncio.gather(*[work_kosan(s) for s in ALL_SYMBOLS])
         
@@ -789,13 +837,14 @@ async def clear_daily_state():
                        f"• %4 TP: <b>{KOSAN_DAILY_STATS['tp_4']}</b>\n"
                        f"• %3 TP: <b>{KOSAN_DAILY_STATS['tp_3']}</b>\n"
                        f"• %2.5 TP: <b>{KOSAN_DAILY_STATS['tp_2_5']}</b>\n"
+                       f"• %2 TP: <b>{KOSAN_DAILY_STATS['tp_2_0']}</b>\n"
                        f"• %1.5 TP: <b>{KOSAN_DAILY_STATS['tp_1_5']}</b>\n"
                        f"• SL: <b>{KOSAN_DAILY_STATS['sl']}</b>\n"
                        f"• ZB Çıkış: <b>{KOSAN_DAILY_STATS['zb_exit']}</b>")
         await send_all(summary_msg)
         
         DATA_CACHE.clear(); LATEST_PRICES.clear()
-        KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
+        KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         save_trades()
     await send_all("🧹 <b>Gün Sonu Temizliği</b>\nSaat 18:30 oldu. Günlük istatistikler sıfırlandı. <b>Açık pozisyonlar (Trend Takip Dahil) korunuyor ve yarın takip edilecek.</b>")
 
@@ -856,7 +905,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. Vadeli + Akıllı Trend Takip + Haftalık Fibo modülü entegre edildi.")
+    logger.info("✅ Bot çalışıyor. F2+F5+XBANK+Spot SL optimizasyonu aktif. RSI 55/45, TP W:3/R:2, SL:2 (Spot).")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
