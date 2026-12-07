@@ -84,7 +84,7 @@ SECTORS = {"🏦 Bankacılık": ["GARAN", "YKBNK", "AKBNK", "ISCTR", "VAKBN", "H
 # ==========================================
 TF_MINUTES = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080}
 KOSAN_RSI_PERIOD = 8; KOSAN_LONG_LEVEL = 75; KOSAN_SHORT_LEVEL = 35
-# YENİ: Optimizasyon sonrası parametreler
+# Optimizasyon sonrası parametreler
 SL_PCT = 2.0; WHITE_BASE_TP_PCT = 3.0; RED_BASE_TP_PCT = 2.0
 TREND_RSI_LONG_MIN = 55; TREND_RSI_SHORT_MAX = 45
 INDEX_RSI_LONG_MIN = 50; INDEX_RSI_SHORT_MAX = 50
@@ -325,68 +325,28 @@ def check_zeki_bey_series(rsi_series, idx, direction, lookback=18, order=2):
             if prev_val >= proj_prev and curr_val < proj_curr: return True
     return False
 
-async def track_kosan(sym, df5, df_1h, df_spot=None):
+async def track_kosan(sym, df5, df_1h):
     trade = KOSAN_AT_TRADES[sym]; long = trade["direction"] == "LONG"; ids = trade.get("msg_ids")
-    
-    # Spot verisi varsa df5 ile birleştir (SL tetikleme için)
-    df5 = df5.copy()
-    if df_spot is not None and not df_spot.empty:
-        try:
-            df_spot_renamed = df_spot[['low', 'high']].rename(columns={'low': 'spot_low', 'high': 'spot_high'})
-            df5 = pd.merge_asof(df5.sort_index(), df_spot_renamed.sort_index(), left_index=True, right_index=True, direction='backward')
-            if 'spot_low' not in df5.columns or df5['spot_low'].isna().all():
-                df5['spot_low'] = df5['low']; df5['spot_high'] = df5['high']
-            else:
-                df5['spot_low'] = df5['spot_low'].fillna(df5['low'])
-                df5['spot_high'] = df5['spot_high'].fillna(df5['high'])
-        except Exception as e:
-            logger.warning(f"Spot merge hatası ({sym}): {e}")
-            df5['spot_low'] = df5['low']; df5['spot_high'] = df5['high']
-    else:
-        df5['spot_low'] = df5['low']; df5['spot_high'] = df5['high']
-    
     new = df5[df5.index > trade["last_bar"]]; closed = False; changed = False
+    exit_price = 0
     
     for ts, bar in new.iterrows():
         hi, lo, op = float(bar['high']), float(bar['low']), float(bar['open'])
-        spot_hi = float(bar['spot_high']); spot_lo = float(bar['spot_low'])
         trade["last_bar"] = ts; changed = True
         
-        # SL tetikleme: SPOT fiyattan
-        sl_hit = spot_lo <= trade["sl"] if long else spot_hi >= trade["sl"]
+        # SL tetikleme (Vadeli fiyat)
+        sl_hit = lo <= trade["sl"] if long else hi >= trade["sl"]
         if sl_hit:
             exit_p = min(op, trade["sl"]) if long else max(op, trade["sl"])
             pnl = (exit_p - trade["avg_cost"]) / trade["avg_cost"] * 100 * (1 if long else -1)
             gap_txt = " (gap ile açılıştan)" if exit_p != trade["sl"] else ""
-            reason = f"🛑 <b>STOP OLDU</b> (Spot SL: {exit_p:,.2f}){gap_txt}"; closed = True; exit_price = exit_p; break
-            
-        if trade["status"] == "WAITING_2ND":
-            ema = float(bar['ema50'])
-            if (long and lo <= ema) or ((not long) and hi >= ema):
-                trade["entry2"] = ema
-                prev_alloc = trade["allocated_tl"]
-                add_alloc = prev_alloc / 2
-                new_alloc = prev_alloc + add_alloc
-                new_avg = ((trade["avg_cost"] * prev_alloc) + (ema * add_alloc)) / new_alloc
+            reason = f"🛑 <b>STOP OLDU</b> ({exit_p:,.2f}){gap_txt}"; closed = True; exit_price = exit_p; break
                 
-                trade["avg_cost"] = round(new_avg, 4)
-                trade["allocated_tl"] = new_alloc
-                trade["sl"], trade["tp"] = calc_sl_tp(trade["avg_cost"], trade["direction"], trade["tp_pct"])
-                trade["status"] = "FULLY_ENTERED"
-                save_trades()
-                msg = (f"🔄 <b>{sym} - 2. GİRİŞ TETİKLENDİ ({add_alloc:,.0f} TL Eklendi)</b> 🔄\n"
-                       f"Fiyat 5M EMA 50'ye ({ema:,.2f}) değdi.\n\n"
-                       f"💰 <b>Toplam Tutar:</b> {trade['allocated_tl']:,.0f} TL\n"
-                       f"💰 <b>Yeni Ortalama Maliyet:</b> {trade['avg_cost']:,.2f}\n"
-                       f"🛑 <b>Yeni Stop (SL %{SL_PCT}, Spot):</b> {trade['sl']:,.2f}\n"
-                       f"🎯 <b>Yeni TP (%{trade['tp_pct']}, Vadeli):</b> {trade['tp']:,.2f}")
-                await send_all(msg, ids); continue
-                
-        # TP tetikleme: VADELI fiyattan
+        # TP tetikleme (Vadeli fiyat)
         tp_hit = hi >= trade["tp"] if long else lo <= trade["tp"]
         if tp_hit:
             pnl = (trade["tp"] - trade["avg_cost"]) / trade["avg_cost"] * 100 * (1 if long else -1)
-            reason = f"🎯 <b>TP VURULDU (TAM KÂR)</b> (Vadeli TP: {trade['tp']:,.2f})"; closed = True; exit_price = trade["tp"]; break
+            reason = f"🎯 <b>TP VURULDU (TAM KÂR)</b> ({trade['tp']:,.2f})"; closed = True; exit_price = trade["tp"]; break
             
     if closed:
         msg = (f"🚨 <b>{sym} İŞLEM KAPANDI</b> 🚨\n{reason}\n📊 <b>K/Z (ort. maliyete göre):</b> %{pnl:+.2f}\n🔎 <b>Tarama:</b> {scan_txt()} | <b>Tetikleyen 5M mum:</b> {bar_txt(ts, '5m')}\nYeni sinyaller aranıyor.")
@@ -400,7 +360,15 @@ async def track_kosan(sym, df5, df_1h, df_spot=None):
             if not trade.get("zb_teyit_sent", False):
                 if check_zeki_bey_series(rsi_series, last_idx, trade["direction"], ZB_LOOKBACK, ZB_ORDER):
                     trade["zb_teyit_sent"] = True
-                    msg = f"🕵️‍♂️ <b>ZEKİ BEY TEYİDİ - {sym}</b>\n1H RSI {trade['direction']} yönlü tepe/dip kırılımı gerçekleşti. İşlem teyit edildi."
+                    zb_tp_pct = WHITE_ZB_TP_PCT if is_white(sym) else RED_ZB_TP_PCT
+                    tp_updated_msg = ""
+                    if trade["tp_pct"] < zb_tp_pct:
+                        trade["tp_pct"] = zb_tp_pct
+                        _, new_tp = calc_sl_tp(trade["avg_cost"], trade["direction"], trade["tp_pct"])
+                        trade["tp"] = new_tp
+                        tp_updated_msg = f"\n🎯 <b>Yeni TP:</b> %{zb_tp_pct} ({new_tp:,.2f})"
+                    
+                    msg = f"🕵️‍♂️ <b>ZEKİ BEY TEYİDİ - {sym}</b>\n1H RSI {trade['direction']} yönlü tepe/dip kırılımı gerçekleşti. İşlem teyit edildi.{tp_updated_msg}"
                     await send_all(msg, ids)
                     save_trades()
                     
@@ -416,11 +384,7 @@ async def check_kosan_at(sym, xu_trend, xu_rsi, xbank_trend, xbank_rsi, xbank_ok
         
         if has_trade:
             LATEST_PRICES[sym] = float(df_5m['close'].iloc[-1])
-            # SPOT verisi SADECE açık pozisyon için çekilir
-            spot_sym = sym.replace("1!", "")
-            df_spot = await fetch_ohlc_async(spot_sym, "5m", limit=500)
-            df_spot = closed_only(df_spot, "5m")
-            await track_kosan(sym, df_5m, df_1h_raw, df_spot); return
+            await track_kosan(sym, df_5m, df_1h_raw); return
             
         if df_1h_raw is None or len(df_1h_raw) < 20: return
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
@@ -446,14 +410,12 @@ async def check_kosan_at(sym, xu_trend, xu_rsi, xbank_trend, xbank_rsi, xbank_ok
         if not can_enter_now(now_t): return
         curr, prev = df.iloc[-1], df.iloc[-2]
         
-        # Banka ise XBANK (varsa), değilse XU030
         is_bank = sym in BANK_STOCKS
         if is_bank and xbank_ok:
             idx_trend = xbank_trend; idx_rsi = xbank_rsi; idx_name = "XBANK"
         else:
             idx_trend = xu_trend; idx_rsi = xu_rsi; idx_name = "XU030"
         
-        # YENİ SİNYAL KOŞULLARI: RSI 55/45 + Endeks RSI onayı
         long_cond = (prev['rsi'] <= KOSAN_LONG_LEVEL and curr['rsi'] > KOSAN_LONG_LEVEL and curr['close'] > curr['ema50'] 
                      and curr['rsi_1h'] > TREND_RSI_LONG_MIN and idx_trend == 1 and idx_rsi > INDEX_RSI_LONG_MIN)
         short_cond = (prev['rsi'] >= KOSAN_SHORT_LEVEL and curr['rsi'] < KOSAN_SHORT_LEVEL and curr['close'] < curr['ema50'] 
@@ -477,10 +439,9 @@ async def check_kosan_at(sym, xu_trend, xu_rsi, xbank_trend, xbank_rsi, xbank_ok
                f"📊 <b>1H RSI(14):</b> {curr['rsi_1h']:.1f} | <b>5M RSI(8):</b> {curr['rsi']:.1f}\n"
                + (f"⏱ <b>15M RSI(8):</b> {curr['rsi15_8']:.1f} (Red List Filtresi)\n" if not is_white(sym) else "")
                + f"🌍 <b>{idx_name} RSI:</b> {idx_rsi:.1f} | Trend: {idx_text}\n\n"
-               f"💰 <b>1. Giriş (Sinyal):</b> {entry:,.2f}\n"
-               f"⏳ <b>2. Giriş Bekleniyor:</b> 5M EMA 50 ({curr['ema50']:,.2f})\n"
-               f"🛑 <b>İlk Stop (SL %{SL_PCT}, Spot Tetikler):</b> {sl:,.2f}\n"
-               f"🎯 <b>TP (%{tp_pct}, Vadeli):</b> {tp:,.2f}\n\n"
+               f"💰 <b>Giriş (Sinyal):</b> {entry:,.2f}\n"
+               f"🛑 <b>Stop (SL %{SL_PCT}):</b> {sl:,.2f}\n"
+               f"🎯 <b>TP (%{tp_pct}):</b> {tp:,.2f}\n\n"
                f"⏱ <b>Veri Gecikmesi:</b> {get_lag_emoji(lag_dk)} {lag_dk} dk\n"
                f"🔎 <b>Tarama:</b> {scan_txt()} | <b>Sinyal mumu (5M):</b> {bar_txt(bar_time, '5m')}")
         
@@ -531,7 +492,7 @@ async def check_kosan_at(sym, xu_trend, xu_rsi, xbank_trend, xbank_rsi, xbank_ok
                 
         ids = await send_all(msg)
         KOSAN_LAST_SIGNAL[sym] = bar_time
-        KOSAN_AT_TRADES[sym] = {"symbol": sym, "direction": direction, "entry1": entry, "entry2": None, "avg_cost": entry, "sl": sl, "tp": tp, "tp_pct": tp_pct, "status": "WAITING_2ND", "zeki_sent": zeki_sent, "zb_teyit_sent": False, "zb_exit_sent": False, "entry_time": datetime.now(TIMEZONE), "last_bar": bar_time, "msg_ids": ids, "allocated_tl": alloc_tl}
+        KOSAN_AT_TRADES[sym] = {"symbol": sym, "direction": direction, "avg_cost": entry, "sl": sl, "tp": tp, "tp_pct": tp_pct, "zeki_sent": zeki_sent, "zb_teyit_sent": False, "zb_exit_sent": False, "entry_time": datetime.now(TIMEZONE), "last_bar": bar_time, "msg_ids": ids, "allocated_tl": alloc_tl}
         save_trades(); KOSAN_DAILY_STATS["signals"] += 1; KOSAN_WEEKLY_STATS["signals"] += 1
     except Exception as e: logger.error(f"Koşan At hatası ({sym}): {e}")
 
@@ -613,7 +574,7 @@ def build_positions_chunks():
             cur_p = LATEST_PRICES.get(sym, pos["avg_cost"]); is_long = pos["direction"] == "LONG"
             pnl_pct = ((cur_p - pos["avg_cost"]) / pos["avg_cost"]) * 100.0 * (1.0 if is_long else -1.0)
             icon = "🟢" if pnl_pct >= 0 else "🔴"
-            pos_text = f"{icon} <b>{sym}</b> | <b>{pos['direction']}</b>\n   • Maliyet: <code>{pos['avg_cost']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | K/Z: <b>%{pnl_pct:+.2f}</b>\n   • SL: <code>{pos['sl']:.2f}</code> (Spot) | TP: <code>%{pos['tp_pct']:.1f}</code> ({pos['tp']:.2f}, Vadeli)\n\n"
+            pos_text = f"{icon} <b>{sym}</b> | <b>{pos['direction']}</b>\n   • Maliyet: <code>{pos['avg_cost']:.2f}</code> | Aktif: <code>{cur_p:.2f}</code> | K/Z: <b>%{pnl_pct:+.2f}</b>\n   • SL: <code>{pos['sl']:.2f}</code> | TP: <code>%{pos['tp_pct']:.1f}</code> ({pos['tp']:.2f})\n\n"
             
             if len(current_chunk) + len(pos_text) > 3500:
                 chunks.append(current_chunk.strip())
@@ -670,7 +631,7 @@ async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             msg += f"\n⚓ <b>30 Dakikalık (30M)</b>\n• EMA 50: {ema50_30m:,.2f}\n"
         if text in KOSAN_AT_TRADES:
             t = KOSAN_AT_TRADES[text]
-            msg += (f"\n🐎 <b>Açık Koşan At ({t['direction']})</b>\n• Ort. maliyet: {t['avg_cost']:,.2f}\n• SL (Spot): {t['sl']:,.2f} | TP (Vadeli): {t['tp']:,.2f}\n")
+            msg += (f"\n🐎 <b>Açık Koşan At ({t['direction']})</b>\n• Ort. maliyet: {t['avg_cost']:,.2f}\n• SL: {t['sl']:,.2f} | TP: {t['tp']:,.2f}\n")
         if text in TREND_TRACKERS:
             t = TREND_TRACKERS[text]
             cur_p = LATEST_PRICES.get(text, t["entry"]); is_long = t["direction"] == "LONG"
@@ -733,7 +694,6 @@ async def cmd_ozet(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(TIMEZONE); session_name = "Sabah" if now.time() < dt_time(14, 0) else "Öğleden Sonra"
     await generate_market_summary(session_name)
 
-# --- CALLBACK BUTON YÖNETİCİSİ ---
 async def button_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.message: return
@@ -786,12 +746,10 @@ async def tick(force=False):
                 df = await fetch_ohlc_async(s, "1h", limit=150)
                 if df is not None: df_1h_cache[s] = df
                 return s
-        # XBANK de listede olacak (endeks için)
         targets = list(ALL_SYMBOLS) + ["XBANK"]
         await asyncio.gather(*[fetch_1h(s) for s in targets])
     except Exception as e: logger.error(f"1H toplu veri çekme hatası: {e}")
     try:
-        # XU030 trend ve RSI
         xu_trend = 0; xu_rsi = 50.0
         try:
             df_xu = df_1h_cache.get("XU030")
@@ -801,7 +759,6 @@ async def tick(force=False):
                 xu_rsi = float(get_rsi(df_xu['close'], 14).iloc[-1])
         except Exception as e: logger.error(f"XU030 endeks verisi çekilemedi: {e}")
         
-        # XBANK trend ve RSI (fallback: XU030)
         xbank_trend = xu_trend; xbank_rsi = xu_rsi; xbank_ok = False
         try:
             df_xb = df_1h_cache.get("XBANK")
@@ -905,7 +862,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. F2+F5+XBANK+Spot SL optimizasyonu aktif. RSI 55/45, TP W:3/R:2, SL:2 (Spot).")
+    logger.info("✅ Bot çalışıyor. ZB TP güncellemesi aktif, Spot SL kaldırıldı, ekleme kaldırıldı, haber modülü silindi.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
