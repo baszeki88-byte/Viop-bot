@@ -84,12 +84,12 @@ KOSAN_RSI_PERIOD = 8; KOSAN_LONG_LEVEL = 75; KOSAN_SHORT_LEVEL = 35
 SL_PCT = 2.0; WHITE_BASE_TP_PCT = 3.0; RED_BASE_TP_PCT = 2.0
 TREND_RSI_LONG_MIN = 55; TREND_RSI_SHORT_MAX = 45
 
-# YENİ: 15M ROC(50) filtresi (tüm liste)
-ROC_15M_PERIOD = 50
-ROC_15M_LONG_MIN = 0.3
-ROC_15M_SHORT_MAX = -0.3
+# 4H ROC(50) filtresi (tüm liste)
+ROC_4H_PERIOD = 50
+ROC_4H_LONG_MIN = 0.3
+ROC_4H_SHORT_MAX = -0.3
 
-# YENİ: 1H Divergence (Uyumsuzluk) uyarı parametreleri
+# 1H Divergence (Uyumsuzluk) uyarı parametreleri
 DIV_LOOKBACK = 40
 DIV_ORDER = 3
 DIV_FRESH_BARS = 8
@@ -333,7 +333,7 @@ def check_zeki_bey_series(rsi_series, idx, direction, lookback=18, order=2):
             if prev_val >= proj_prev and curr_val < proj_curr: return True
     return False
 
-# --- YENİ: 1H DIVERGENCE (UYUMSUZLUK) UYARISI ---
+# --- 1H DIVERGENCE (UYUMSUZLUK) UYARISI ---
 async def check_divergence_1h(sym, df_1h_raw):
     try:
         if df_1h_raw is None or len(df_1h_raw) < 70: return
@@ -368,7 +368,6 @@ async def check_divergence_1h(sym, df_1h_raw):
         alert_dir = None
         alert_msg = None
 
-        # Bearish divergence: price higher high, ROC lower high (ROC was positive)
         peaks = find_peaks(price_vals, DIV_ORDER)
         if len(peaks) >= 2:
             p1, p2 = peaks[-2], peaks[-1]
@@ -388,7 +387,6 @@ async def check_divergence_1h(sym, df_1h_raw):
                         f"⏰ Saat: {now.strftime('%H:%M')}"
                     )
 
-        # Bullish divergence: price lower low, ROC higher low (ROC was negative)
         if alert_dir is None:
             troughs = find_troughs(price_vals, DIV_ORDER)
             if len(troughs) >= 2:
@@ -488,15 +486,15 @@ async def check_kosan_at(sym, df_1h_raw):
         if df_1h_raw is None or len(df_1h_raw) < 20: return
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
         
-        # YENİ: 15M ROC(50) tüm hisseler için
-        df_15m_raw = await fetch_ohlc_async(sym, "15m", limit=150)
-        if df_15m_raw is None or df_15m_raw.empty: return
-        if len(df_15m_raw) < ROC_15M_PERIOD + 2: return
-        df_15m = df_15m_raw.copy()
-        df_15m['roc_50'] = df_15m['close'].pct_change(ROC_15M_PERIOD) * 100
+        # 4H ROC(50) tüm hisseler için
+        df_4h_raw = await fetch_ohlc_async(sym, "4h", limit=150)
+        if df_4h_raw is None or df_4h_raw.empty: return
+        if len(df_4h_raw) < ROC_4H_PERIOD + 2: return
+        df_4h = df_4h_raw.copy()
+        df_4h['roc_50'] = df_4h['close'].pct_change(ROC_4H_PERIOD) * 100
         
         df = pd.merge_asof(df_5m[['open', 'high', 'low', 'close', 'rsi', 'ema50']].sort_index(), df_1h[['rsi_1h']].sort_index(), left_index=True, right_index=True, direction='backward')
-        df = pd.merge_asof(df.sort_index(), df_15m[['roc_50']].sort_index(), left_index=True, right_index=True, direction='backward')
+        df = pd.merge_asof(df.sort_index(), df_4h[['roc_50']].sort_index(), left_index=True, right_index=True, direction='backward')
         
         df = df.dropna()
         if len(df) < 2: return
@@ -509,9 +507,9 @@ async def check_kosan_at(sym, df_1h_raw):
         curr, prev = df.iloc[-1], df.iloc[-2]
         
         long_cond = (prev['rsi'] <= KOSAN_LONG_LEVEL and curr['rsi'] > KOSAN_LONG_LEVEL and curr['close'] > curr['ema50'] 
-                     and curr['rsi_1h'] > TREND_RSI_LONG_MIN and curr['roc_50'] > ROC_15M_LONG_MIN)
+                     and curr['rsi_1h'] > TREND_RSI_LONG_MIN and curr['roc_50'] > ROC_4H_LONG_MIN)
         short_cond = (prev['rsi'] >= KOSAN_SHORT_LEVEL and curr['rsi'] < KOSAN_SHORT_LEVEL and curr['close'] < curr['ema50'] 
-                      and curr['rsi_1h'] < TREND_RSI_SHORT_MAX and curr['roc_50'] < ROC_15M_SHORT_MAX)
+                      and curr['rsi_1h'] < TREND_RSI_SHORT_MAX and curr['roc_50'] < ROC_4H_SHORT_MAX)
         
         if not (long_cond or short_cond): return
         direction = "LONG" if long_cond else "SHORT"; entry = float(curr['close'])
@@ -525,7 +523,7 @@ async def check_kosan_at(sym, df_1h_raw):
                f"✅ <b>1. Giriş: {alloc_tl:,.0f} TL</b>\n\n"
                f"{dir_emoji} <b>Yön:</b> {direction}\n"
                f"📊 <b>1H RSI(14):</b> {curr['rsi_1h']:.1f} | <b>5M RSI(8):</b> {curr['rsi']:.1f}\n"
-               f"⏱ <b>15M ROC(50):</b> {curr['roc_50']:+.2f} (Eşik: ±{ROC_15M_LONG_MIN})\n\n"
+               f"⏱ <b>4H ROC(50):</b> {curr['roc_50']:+.2f} (Eşik: ±{ROC_4H_LONG_MIN})\n\n"
                f"💰 <b>Giriş (Sinyal):</b> {entry:,.2f}\n"
                f"🛑 <b>Stop (SL %{SL_PCT}):</b> {sl:,.2f}\n"
                f"🎯 <b>TP (%{tp_pct}):</b> {tp:,.2f}\n\n"
@@ -928,7 +926,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. Endeks filtresi kaldırıldı, 15M ROC(50) ±0.3 tüm listeye eklendi, 1H Uyumsuzluk uyarısı aktif.")
+    logger.info("✅ Bot çalışıyor. 4H ROC(50) ±0.3 filtresi aktif. Tarama saatleri değişmedi.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
