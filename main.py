@@ -264,16 +264,48 @@ def get_rsi(series, period=8):
     avg_gain = gain.ewm(alpha=1/period, adjust=False, min_periods=period).mean(); avg_loss = loss.ewm(alpha=1/period, adjust=False, min_periods=period).mean()
     rs = avg_gain / avg_loss; return 100 - (100 / (1 + rs))
 
+def _map_limit_to_valid_period(interval, limit):
+    iv = str(interval).lower()
+    lim = int(limit or 150)
+    if iv in ("1m", "2m", "3m", "5m", "15m", "30m"):
+        if lim <= 80: return "5d"
+        if lim <= 250: return "1mo"
+        if lim <= 600: return "3mo"
+        return "6mo"
+    if iv in ("1h", "60m"):
+        if lim <= 40: return "1mo"
+        if lim <= 160: return "3mo"
+        if lim <= 450: return "6mo"
+        return "1y"
+    if iv in ("4h", "240m"):
+        if lim <= 60: return "3mo"
+        if lim <= 180: return "1y"
+        if lim <= 450: return "2y"
+        return "5y"
+    if iv == "1d":
+        if lim <= 5: return "1mo"
+        if lim <= 20: return "3mo"
+        if lim <= 120: return "6mo"
+        if lim <= 250: return "1y"
+        return "2y"
+    if iv == "1w":
+        if lim <= 10: return "6mo"
+        if lim <= 30: return "1y"
+        return "2y"
+    return "1y"
+
 def fetch_ohlc(symbol, interval, limit=500):
+    period = _map_limit_to_valid_period(interval, limit)
     for attempt in range(3):
         try:
-            df = bp.Ticker(symbol).history(period=f"{limit + 2} bar", interval=interval)
+            df = bp.Ticker(symbol).history(period=period, interval=interval)
             if df is not None and not df.empty:
+                df = df.copy()
                 df.columns = [str(c).lower() for c in df.columns]
                 if not isinstance(df.index, pd.DatetimeIndex): df.index = pd.to_datetime(df.index)
                 if df.index.tz is None: df.index = df.index.tz_localize(TIMEZONE)
                 else: df.index = df.index.tz_convert(TIMEZONE)
-                return df
+                return df.tail(limit + 2)
         except Exception as e:
             logger.error(f"Veri çekme hatası ({symbol} {interval}): {e}"); time_module.sleep(2)
     return None
@@ -305,7 +337,7 @@ async def fetch_ohlc_async(symbol, interval, limit=500):
 
 async def fetch_4h_isolated(symbol, limit=150):
     """Koşan At veri havuzundan tamamen bağımsız 4H veri çekimi.
-    Önce 4h, sonra 240m, en olmazsa 1h -> 4h resample dener.
+    Geçerli periyotlarla önce 4h, sonra 240m, en olmazsa 1h -> 4h resample dener.
     Hata durumunda (None, hata_metni) döner."""
     cache_key = f"4H_{symbol}_{limit}"
     if cache_key in ROC_4H_CACHE:
@@ -320,36 +352,36 @@ async def fetch_4h_isolated(symbol, limit=150):
         def _work():
             min_needed = 92
             last_err = None
-            # 1) Doğrudan 4h
+            # 1) Doğrudan 4h (geçerli periyot: 1y)
             try:
-                df = bp.Ticker(symbol).history(period=f"{limit + 2} bar", interval="4h")
+                df = bp.Ticker(symbol).history(period="1y", interval="4h")
                 if df is not None and not df.empty:
-                    df = normalize_ohlc_df(df)
+                    df = normalize_ohlc_df(df).tail(limit + 2)
                     if len(df) >= min_needed:
                         return df, None
                     last_err = f"4h yetersiz ({len(df)} bar)"
             except Exception as e:
                 last_err = f"4h: {e}"
 
-            # 2) 240m denemesi
+            # 2) 240m denemesi (geçerli periyot: 1y)
             try:
-                df = bp.Ticker(symbol).history(period=f"{limit + 2} bar", interval="240m")
+                df = bp.Ticker(symbol).history(period="1y", interval="240m")
                 if df is not None and not df.empty:
-                    df = normalize_ohlc_df(df)
+                    df = normalize_ohlc_df(df).tail(limit + 2)
                     if len(df) >= min_needed:
                         return df, None
                     last_err = f"{last_err} | 240m yetersiz ({len(df)} bar)" if last_err else f"240m yetersiz ({len(df)} bar)"
             except Exception as e:
                 last_err = f"{last_err} | 240m: {e}" if last_err else f"240m: {e}"
 
-            # 3) 1h çekip 4h'ya resample
+            # 3) 1h çekip 4h'ya resample (geçerli periyot: 1y)
             try:
-                df1h = bp.Ticker(symbol).history(period=f"{(limit * 4) + 8} bar", interval="1h")
+                df1h = bp.Ticker(symbol).history(period="1y", interval="1h")
                 if df1h is not None and not df1h.empty:
                     df1h = normalize_ohlc_df(df1h)
                     ohlc = df1h.resample("4h").agg({
                         "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
-                    }).dropna(subset=["open", "high", "low", "close"])
+                    }).dropna(subset=["open", "high", "low", "close"]).tail(limit + 2)
                     if not ohlc.empty and len(ohlc) >= min_needed:
                         return ohlc, None
                     last_err = f"{last_err} | 1h resample yetersiz ({len(ohlc)} bar)" if last_err else f"1h resample yetersiz ({len(ohlc)} bar)"
@@ -654,6 +686,7 @@ async def check_kosan_at(sym, df_1h_raw, df_4h_raw=None):
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
         
         # Koşan At: sadece 1H RSI(14) + 5M RSI(8)/EMA(50). ROC kullanılmıyor.
+        # NOT: df_1h_raw açık (kapanmamış) 1H mumunu içerir; merge_asof ile güncel 1H RSI kullanılır.
         df = pd.merge_asof(df_5m[['open', 'high', 'low', 'close', 'rsi', 'ema50']].sort_index(), df_1h[['rsi_1h']].sort_index(), left_index=True, right_index=True, direction='backward')
         
         df = df.dropna()
@@ -1157,7 +1190,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. Koşan At ROC'suz. 4H ROC(50) uyumsuzluk uyarısı izole çalışıyor ve sıfır kesişimini takip ediyor.")
+    logger.info("✅ Bot çalışıyor. Koşan At ROC'suz (1H açık mum dahil). 4H ROC(50) uyumsuzluk uyarısı izole çalışıyor ve sıfır kesişimini takip ediyor.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
