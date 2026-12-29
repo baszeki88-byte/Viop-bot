@@ -46,6 +46,7 @@ else:
 
 KOSAN_AT_FILE = os.path.join(DATA_DIR, "kosan_at_trades.json")
 TREND_TRACK_FILE = os.path.join(DATA_DIR, "trend_trackers.json")
+ROC_TRACK_FILE = os.path.join(DATA_DIR, "roc_trackers.json")
 
 last_error_time = {}
 async def send_admin_alert(error_msg, error_key="general"):
@@ -101,11 +102,20 @@ MARKET_OPEN_MSG_TIME = dt_time(9, 50); EARLY_WINDOW_START = dt_time(10, 0); EARL
 KOSAN_AT_TRADES = {}; KOSAN_LAST_SIGNAL = {}
 TREND_TRACKERS = {}
 DIVERGENCE_LAST = {}
+ROC_TRACKERS = {}
 LATEST_PRICES = {}
 KOSAN_DAILY_STATS = {"date": "", "signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0}
 KOSAN_WEEKLY_STATS = {"week_key": "", "signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0}
 STATE_LOCK = asyncio.Lock(); is_scanning = False; background_tasks = set()
-DATA_CACHE = {}; CACHE_TTL = 60; EXECUTOR = ThreadPoolExecutor(max_workers=20); FETCH_SEM = asyncio.Semaphore(4)
+DATA_CACHE = {}; CACHE_TTL = 60
+EXECUTOR = ThreadPoolExecutor(max_workers=20)
+FETCH_SEM = asyncio.Semaphore(4)
+
+# 4H izole veri çekimi için ayrı havuz ve semaphore
+DIV_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+DIV_FETCH_SEM = asyncio.Semaphore(2)
+ROC_4H_CACHE = {}
+ROC_4H_CACHE_TTL = 900  # 15 dakika (4H bar kapandıkça yenilenir)
 
 # ==========================================
 # YARDIMCI FONKSİYONLAR
@@ -192,13 +202,23 @@ def save_trades():
             out_trend[k] = t
         with open(TREND_TRACK_FILE + ".tmp", "w", encoding="utf-8") as f: json.dump(out_trend, f, ensure_ascii=False, indent=2)
         os.replace(TREND_TRACK_FILE + ".tmp", TREND_TRACK_FILE)
+
+        out_roc = {}
+        for k, v in ROC_TRACKERS.items():
+            t = v.copy()
+            for fld in ("alert_time", "zero_time", "bar_time"):
+                if isinstance(t.get(fld), (datetime, pd.Timestamp)):
+                    t[fld] = t[fld].isoformat()
+            out_roc[k] = t
+        with open(ROC_TRACK_FILE + ".tmp", "w", encoding="utf-8") as f: json.dump(out_roc, f, ensure_ascii=False, indent=2)
+        os.replace(ROC_TRACK_FILE + ".tmp", ROC_TRACK_FILE)
     except Exception as e: logger.error(f"Trade kayıt hatası: {e}")
 
 def _parse_dt(s):
     dt = datetime.fromisoformat(s); return TIMEZONE.localize(dt) if dt.tzinfo is None else dt
 
 def load_trades():
-    global KOSAN_AT_TRADES, TREND_TRACKERS
+    global KOSAN_AT_TRADES, TREND_TRACKERS, ROC_TRACKERS
     if os.path.exists(KOSAN_AT_FILE):
         try:
             with open(KOSAN_AT_FILE, "r", encoding="utf-8") as f: loaded = json.load(f)
@@ -218,6 +238,16 @@ def load_trades():
                 TREND_TRACKERS[k] = v
             logger.info(f"✅ {len(TREND_TRACKERS)} aktif Trend Takip işlemi yüklendi.")
         except Exception as e: logger.error(f"Trend yükleme hatası: {e}")
+
+    if os.path.exists(ROC_TRACK_FILE):
+        try:
+            with open(ROC_TRACK_FILE, "r", encoding="utf-8") as f: loaded = json.load(f)
+            for k, v in loaded.items():
+                for fld in ("alert_time", "zero_time", "bar_time"):
+                    if isinstance(v.get(fld), str): v[fld] = _parse_dt(v[fld])
+                ROC_TRACKERS[k] = v
+            logger.info(f"✅ {len(ROC_TRACKERS)} aktif ROC Uyumsuzluk takibi yüklendi.")
+        except Exception as e: logger.error(f"ROC takip yükleme hatası: {e}")
 
 async def send_all(text, reply_ids=None):
     ids = {}
@@ -248,6 +278,17 @@ def fetch_ohlc(symbol, interval, limit=500):
             logger.error(f"Veri çekme hatası ({symbol} {interval}): {e}"); time_module.sleep(2)
     return None
 
+def normalize_ohlc_df(df):
+    df = df.copy()
+    df.columns = [str(c).lower() for c in df.columns]
+    if not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index)
+    if df.index.tz is None:
+        df.index = df.index.tz_localize(TIMEZONE)
+    else:
+        df.index = df.index.tz_convert(TIMEZONE)
+    return df
+
 async def fetch_ohlc_async(symbol, interval, limit=500):
     cache_key = f"{symbol}_{interval}_{limit}"
     if cache_key in DATA_CACHE:
@@ -261,6 +302,72 @@ async def fetch_ohlc_async(symbol, interval, limit=500):
             return df
     except asyncio.TimeoutError: logger.warning(f"Timeout: {symbol} {interval}"); return None
     except Exception as e: logger.error(f"Async Fetch Hatası ({symbol}): {e}"); return None
+
+async def fetch_4h_isolated(symbol, limit=150):
+    """Koşan At veri havuzundan tamamen bağımsız 4H veri çekimi.
+    Önce 4h, sonra 240m, en olmazsa 1h -> 4h resample dener.
+    Hata durumunda (None, hata_metni) döner."""
+    cache_key = f"4H_{symbol}_{limit}"
+    if cache_key in ROC_4H_CACHE:
+        cached_df, cache_time = ROC_4H_CACHE[cache_key]
+        if time_module.time() - cache_time < ROC_4H_CACHE_TTL:
+            return cached_df.copy(), None
+
+    async with DIV_FETCH_SEM:
+        await asyncio.sleep(0.25)
+        loop = asyncio.get_running_loop()
+
+        def _work():
+            min_needed = 92
+            last_err = None
+            # 1) Doğrudan 4h
+            try:
+                df = bp.Ticker(symbol).history(period=f"{limit + 2} bar", interval="4h")
+                if df is not None and not df.empty:
+                    df = normalize_ohlc_df(df)
+                    if len(df) >= min_needed:
+                        return df, None
+                    last_err = f"4h yetersiz ({len(df)} bar)"
+            except Exception as e:
+                last_err = f"4h: {e}"
+
+            # 2) 240m denemesi
+            try:
+                df = bp.Ticker(symbol).history(period=f"{limit + 2} bar", interval="240m")
+                if df is not None and not df.empty:
+                    df = normalize_ohlc_df(df)
+                    if len(df) >= min_needed:
+                        return df, None
+                    last_err = f"{last_err} | 240m yetersiz ({len(df)} bar)" if last_err else f"240m yetersiz ({len(df)} bar)"
+            except Exception as e:
+                last_err = f"{last_err} | 240m: {e}" if last_err else f"240m: {e}"
+
+            # 3) 1h çekip 4h'ya resample
+            try:
+                df1h = bp.Ticker(symbol).history(period=f"{(limit * 4) + 8} bar", interval="1h")
+                if df1h is not None and not df1h.empty:
+                    df1h = normalize_ohlc_df(df1h)
+                    ohlc = df1h.resample("4h").agg({
+                        "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
+                    }).dropna(subset=["open", "high", "low", "close"])
+                    if not ohlc.empty and len(ohlc) >= min_needed:
+                        return ohlc, None
+                    last_err = f"{last_err} | 1h resample yetersiz ({len(ohlc)} bar)" if last_err else f"1h resample yetersiz ({len(ohlc)} bar)"
+            except Exception as e:
+                last_err = f"{last_err} | 1h resample: {e}" if last_err else f"1h resample: {e}"
+
+            return None, (last_err or "Bilinmeyen 4H veri hatası")
+
+        try:
+            df4h, err = await asyncio.wait_for(loop.run_in_executor(DIV_EXECUTOR, _work), timeout=25.0)
+            if df4h is not None:
+                ROC_4H_CACHE[cache_key] = (df4h, time_module.time())
+                return df4h.copy(), None
+            return None, err
+        except asyncio.TimeoutError:
+            return None, "4H timeout (25 sn)"
+        except Exception as e:
+            return None, str(e)
 
 def is_white(symbol): return symbol in WHITE_LIST
 def badge(symbol): return "⬜🏳️ WHITE LIST" if is_white(symbol) else "🟥🚩 RED LIST"
@@ -329,7 +436,7 @@ def check_zeki_bey_series(rsi_series, idx, direction, lookback=18, order=2):
             if prev_val >= proj_prev and curr_val < proj_curr: return True
     return False
 
-# --- 4H DIVERGENCE (UYUMSUZLUK) UYARISI ---
+# --- 4H DIVERGENCE (UYUMSUZLUK) UYARISI + SIFIR KESİŞİM TAKİBİ ---
 async def check_divergence_4h(sym, df_4h_raw):
     try:
         if df_4h_raw is None or len(df_4h_raw) < 90: return
@@ -340,9 +447,58 @@ async def check_divergence_4h(sym, df_4h_raw):
         df = df.dropna(subset=['close', 'roc_50'])
         if len(df) < 20: return
         last_closed_bar = df.index[-1]
+        now = datetime.now(TIMEZONE)
+        curr_roc = float(df['roc_50'].iloc[-1])
+        curr_price = float(df['close'].iloc[-1])
+
+        # 1) Mevcut ROC takipçisi varsa güncel değerleri ve sıfır kesişimini kontrol et
+        if sym in ROC_TRACKERS:
+            trk = ROC_TRACKERS[sym]
+            prev_roc = float(trk.get("last_roc", trk.get("alert_roc", curr_roc)))
+            changed_trk = False
+
+            if trk.get("current_roc") != curr_roc or trk.get("current_price") != curr_price:
+                trk["current_roc"] = curr_roc
+                trk["current_price"] = curr_price
+                changed_trk = True
+
+            if not trk.get("zero_notified", False):
+                crossed_up = (trk["direction"] == "LONG" and prev_roc <= 0 and curr_roc > 0)
+                crossed_down = (trk["direction"] == "SHORT" and prev_roc >= 0 and curr_roc < 0)
+
+                if crossed_up or crossed_down:
+                    if crossed_up:
+                        title = "📈 <b>YÜKSELEN TREND BAŞLADI</b>"
+                        desc = "Bullish uyumsuzluk sonrası ROC(50) sıfırın üstüne geçti."
+                        status = "Yükselen trend başladı"
+                    else:
+                        title = "📉 <b>DÜŞEN TREND BAŞLADI</b>"
+                        desc = "Bearish uyumsuzluk sonrası ROC(50) sıfırın altına indi."
+                        status = "Düşen trend başladı"
+
+                    reply_msg = (
+                        f"{title} — {sym}\n"
+                        f"{desc}\n\n"
+                        f"• Uyarı ROC(50): {trk.get('alert_roc', 0.0):+.2f} | Fiyat: {trk.get('alert_price', 0.0):,.2f}\n"
+                        f"• Güncel ROC(50): {curr_roc:+.2f} | Fiyat: {curr_price:,.2f}\n"
+                        f"• Kesişim mumu (4H): {last_closed_bar.strftime('%d.%m %H:%M')}\n"
+                        f"⏰ Saat: {now.strftime('%H:%M')}"
+                    )
+                    await send_all(reply_msg, reply_ids=trk.get("msg_ids"))
+                    trk["zero_notified"] = True
+                    trk["zero_time"] = now
+                    trk["status"] = status
+                    changed_trk = True
+
+            trk["last_roc"] = curr_roc
+            if changed_trk:
+                save_trades()
+
+        # 2) Yeni uyumsuzluk uyarısı kontrolü
         state = DIVERGENCE_LAST.get(sym)
         if state and state.get("bar_time") == last_closed_bar:
             return
+
         look = df.iloc[-DIV_LOOKBACK:]
         if len(look) < 15: return
         price_vals = look['close'].values
@@ -360,7 +516,6 @@ async def check_divergence_4h(sym, df_4h_raw):
                 if data[i] == min(data[i - order:i + order + 1]): troughs.append(i)
             return troughs
 
-        now = datetime.now(TIMEZONE)
         alert_dir = None
         alert_msg = None
 
@@ -407,8 +562,27 @@ async def check_divergence_4h(sym, df_4h_raw):
             if state and state.get("direction") == alert_dir and state.get("time") and (now - state.get("time")).total_seconds() < DIV_COOLDOWN_HOURS * 3600:
                 DIVERGENCE_LAST[sym] = {"direction": state.get("direction"), "time": state.get("time"), "bar_time": last_closed_bar}
                 return
-            await send_all(alert_msg)
+
+            ids = await send_all(alert_msg)
             DIVERGENCE_LAST[sym] = {"direction": alert_dir, "time": now, "bar_time": last_closed_bar}
+
+            # ROC takip listesine ekle / güncelle (haftalık temizliğe kadar kalır)
+            ROC_TRACKERS[sym] = {
+                "symbol": sym,
+                "direction": alert_dir,  # LONG veya SHORT
+                "type": "Bullish" if alert_dir == "LONG" else "Bearish",
+                "alert_roc": float(roc_vals[-1]),
+                "alert_price": float(price_vals[-1]),
+                "last_roc": float(roc_vals[-1]),
+                "current_roc": float(roc_vals[-1]),
+                "current_price": float(price_vals[-1]),
+                "alert_time": now,
+                "bar_time": last_closed_bar,
+                "msg_ids": ids,
+                "zero_notified": False,
+                "status": "Sıfır bekleniyor",
+            }
+            save_trades()
         else:
             DIVERGENCE_LAST[sym] = {"direction": state.get("direction") if state else None,
                                     "time": state.get("time") if state else now,
@@ -463,12 +637,9 @@ async def track_kosan(sym, df5, df_1h):
                     
     if changed: save_trades()
 
-async def check_kosan_at(sym, df_1h_raw, df_4h_raw):
+async def check_kosan_at(sym, df_1h_raw, df_4h_raw=None):
     try:
-        # Divergence uyarısı 4H üzerinden bağımsız çalışır
-        if df_4h_raw is not None:
-            await check_divergence_4h(sym, df_4h_raw)
-
+        # NOT: Divergence kontrolü artık burada değil, izole 4H dalında çalışıyor.
         has_trade = sym in KOSAN_AT_TRADES
         df_5m = await fetch_ohlc_async(sym, "5m", limit=500 if has_trade else 150)
         df_5m = closed_only(df_5m, "5m")
@@ -482,7 +653,7 @@ async def check_kosan_at(sym, df_1h_raw, df_4h_raw):
         if df_1h_raw is None or len(df_1h_raw) < 20: return
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
         
-        # 4H ROC filtresi kaldırıldı — sadece 1H RSI + 5M RSI/EMA kullanılıyor
+        # Koşan At: sadece 1H RSI(14) + 5M RSI(8)/EMA(50). ROC kullanılmıyor.
         df = pd.merge_asof(df_5m[['open', 'high', 'low', 'close', 'rsi', 'ema50']].sort_index(), df_1h[['rsi_1h']].sort_index(), left_index=True, right_index=True, direction='backward')
         
         df = df.dropna()
@@ -635,7 +806,7 @@ async def generate_market_summary(session_name):
     except Exception as e: logger.error(f"Özet fonksiyonu hatası: {e}")
 
 def build_positions_chunks():
-    if not KOSAN_AT_TRADES and not TREND_TRACKERS:
+    if not KOSAN_AT_TRADES and not TREND_TRACKERS and not ROC_TRACKERS:
         return ["📭 Açık pozisyon bulunmuyor."]
     
     chunks = []
@@ -676,6 +847,34 @@ def build_positions_chunks():
             else:
                 current_chunk += pos_text
 
+    if ROC_TRACKERS:
+        roc_header = "⚠️ <b>4H ROC(50) Uyumsuzluk Takibi (Haftalık Temizlik):</b>\n"
+        if len(current_chunk) + len(roc_header) > 3500:
+            chunks.append(current_chunk.strip())
+            current_chunk = "📋 <b>AÇIK POZİSYONLAR (Devam)</b>\n\n" + roc_header
+        else:
+            current_chunk += roc_header
+
+        for sym, trk in list(ROC_TRACKERS.items()):
+            alert_roc = float(trk.get("alert_roc", 0.0))
+            curr_roc = float(trk.get("current_roc", alert_roc))
+            alert_price = float(trk.get("alert_price", 0.0))
+            curr_price = float(trk.get("current_price", alert_price))
+            dir_txt = "Bullish (LONG)" if trk.get("direction") == "LONG" else "Bearish (SHORT)"
+            status = trk.get("status", "Sıfır bekleniyor")
+            icon = "✅" if trk.get("zero_notified") else ("📈" if trk.get("direction") == "LONG" else "📉")
+            pos_text = (
+                f"{icon} <b>{sym}</b> | <b>{dir_txt}</b>\n"
+                f"   • Uyarı ROC(50): <code>{alert_roc:+.2f}</code> | Güncel ROC(50): <code>{curr_roc:+.2f}</code>\n"
+                f"   • Uyarı Fiyat: <code>{alert_price:.2f}</code> | Güncel: <code>{curr_price:.2f}</code>\n"
+                f"   • Durum: <b>{status}</b>\n\n"
+            )
+            if len(current_chunk) + len(pos_text) > 3500:
+                chunks.append(current_chunk.strip())
+                current_chunk = "📋 <b>AÇIK POZİSYONLAR (Devam)</b>\n\n" + pos_text
+            else:
+                current_chunk += pos_text
+
     if current_chunk.strip():
         chunks.append(current_chunk.strip())
         
@@ -710,6 +909,12 @@ async def analyze_symbol(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             cur_p = LATEST_PRICES.get(text, t["entry"]); is_long = t["direction"] == "LONG"
             pnl = ((cur_p - t["entry"])/t["entry"])*100 * (1 if is_long else -1)
             msg += (f"\n📈 <b>Açık Trend Takip ({t['direction']} #{t['count']})</b>\n• İlk Giriş: {t['entry']:,.2f}\n• Toplam K/Z: %{pnl:+.2f}\n")
+        if text in ROC_TRACKERS:
+            t = ROC_TRACKERS[text]
+            dir_txt = "Bullish (LONG)" if t.get("direction") == "LONG" else "Bearish (SHORT)"
+            msg += (f"\n⚠️ <b>4H ROC Uyumsuzluk Takibi</b>\n• Yön: {dir_txt}\n"
+                    f"• Uyarı ROC(50): {t.get('alert_roc', 0.0):+.2f} | Güncel: {t.get('current_roc', 0.0):+.2f}\n"
+                    f"• Durum: {t.get('status', 'Sıfır bekleniyor')}\n")
         await update.message.reply_text(msg, parse_mode="HTML")
     except Exception as e: logger.error(f"Analiz hatası: {e}"); await update.message.reply_text(f"❌ Analiz hatası: {e}")
 
@@ -800,10 +1005,44 @@ async def weekly_summary_and_cleanup():
         KOSAN_AT_TRADES.clear(); KOSAN_LAST_SIGNAL.clear(); DATA_CACHE.clear()
         TREND_TRACKERS.clear()
         DIVERGENCE_LAST.clear()
+        ROC_TRACKERS.clear()
+        ROC_4H_CACHE.clear()
         KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         KOSAN_WEEKLY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         save_trades()
-    await send_all("🧹 <b>Haftalık Genel Temizlik Yapıldı</b>\nTüm pozisyonlar (Trend Takip Dahil) ve istatistikler sıfırlandı. Pazartesi yeni sinyallerle başlanacak.")
+    await send_all("🧹 <b>Haftalık Genel Temizlik Yapıldı</b>\nTüm pozisyonlar (Trend Takip ve ROC Uyumsuzluk Takibi Dahil) ve istatistikler sıfırlandı. Pazartesi yeni sinyallerle başlanacak.")
+
+async def run_divergence_branch():
+    """4H ROC(50) uyumsuzluk uyarılarını Koşan At'tan bağımsız çalıştırır.
+    4H verisi alınamayan hisseler varsa sessiz atlamaz, açık hata mesajı gönderir."""
+    errors = []
+    async def work_div(sym):
+        try:
+            df4h, err = await fetch_4h_isolated(sym, limit=150)
+            if df4h is None:
+                errors.append((sym, err or "4H verisi alınamadı"))
+                return False
+            if len(df4h) < 90:
+                errors.append((sym, f"Yetersiz 4H verisi ({len(df4h)} bar, min 90)"))
+                return False
+            await check_divergence_4h(sym, df4h)
+            return True
+        except Exception as e:
+            logger.error(f"4H divergence tarama hatası ({sym}): {e}")
+            errors.append((sym, str(e)))
+            return False
+
+    res = await asyncio.gather(*[work_div(s) for s in ALL_SYMBOLS])
+    failed = res.count(False)
+    if failed > 0:
+        sample = "; ".join([f"{s}: {e}" for s, e in errors[:3]])
+        msg = (
+            f"🚨 <b>SİSTEM HATASI</b>\n"
+            f"⚠️ <b>4H Veri / Uyumsuzluk Sorunu</b>\n"
+            f"{failed}/{len(ALL_SYMBOLS)} hisse için 4H verisi alınamadı.\n"
+            f"🔎 <b>Örnek hata:</b> {sample}"
+        )
+        await send_all(msg)
 
 async def tick(force=False):
     global is_scanning, SCAN_TIME
@@ -813,18 +1052,15 @@ async def tick(force=False):
     SCAN_TIME = datetime.now(TIMEZONE)
     logger.info(f"🔄 Tarama başladı. (Zaman: {datetime.now(TIMEZONE).strftime('%H:%M')})")
     df_1h_cache = {}
-    df_4h_cache = {}
     try:
         sem = asyncio.Semaphore(10)
-        async def fetch_1h_and_4h(s):
+        async def fetch_1h(s):
             async with sem:
                 df_1h = await fetch_ohlc_async(s, "1h", limit=150)
-                df_4h = await fetch_ohlc_async(s, "4h", limit=150)
                 if df_1h is not None: df_1h_cache[s] = df_1h
-                if df_4h is not None: df_4h_cache[s] = df_4h
                 return s
-        await asyncio.gather(*[fetch_1h_and_4h(s) for s in ALL_SYMBOLS])
-    except Exception as e: logger.error(f"1H/4H toplu veri çekme hatası: {e}")
+        await asyncio.gather(*[fetch_1h(s) for s in ALL_SYMBOLS])
+    except Exception as e: logger.error(f"1H toplu veri çekme hatası: {e}")
     try:
         async def run_kosan_branch():
             sem_kosan = asyncio.Semaphore(10)
@@ -832,15 +1068,17 @@ async def tick(force=False):
                 async with sem_kosan:
                     try:
                         df_1h = df_1h_cache.get(sym)
-                        df_4h = df_4h_cache.get(sym)
                         if df_1h is None: return False
-                        await check_kosan_at(sym, df_1h, df_4h); return True
+                        await check_kosan_at(sym, df_1h, None); return True
                     except Exception as e: logger.error(f"Koşan At tarama hatası ({sym}): {e}"); return False
             return await asyncio.gather(*[work_kosan(s) for s in ALL_SYMBOLS])
         
         kosan_res = await run_kosan_branch()
         failed = kosan_res.count(False)
         if failed >= 15: await send_admin_alert(f"⚠️ <b>Tarama Sorunu</b>\n{failed}/{len(ALL_SYMBOLS)} hisse için veri alınamadı.", "scan_fail")
+
+        # 4H Uyumsuzluk taraması Koşan At'tan bağımsız izole dal
+        await run_divergence_branch()
     finally: is_scanning = False
 
 async def clear_daily_state():
@@ -857,9 +1095,10 @@ async def clear_daily_state():
         await send_all(summary_msg)
         
         DATA_CACHE.clear(); LATEST_PRICES.clear()
+        # NOT: ROC_TRACKERS ve DIVERGENCE_LAST gün sonunda silinmez; sadece haftalık temizlikte silinir.
         KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         save_trades()
-    await send_all("🧹 <b>Gün Sonu Temizliği</b>\nSaat 18:30 oldu. Günlük istatistikler sıfırlandı. <b>Açık pozisyonlar (Trend Takip Dahil) korunuyor ve yarın takip edilecek.</b>")
+    await send_all("🧹 <b>Gün Sonu Temizliği</b>\nSaat 18:30 oldu. Günlük istatistikler sıfırlandı. <b>Açık pozisyonlar (Trend Takip ve 4H ROC Uyumsuzluk Takibi Dahil) korunuyor ve yarın takip edilecek.</b>")
 
 async def market_open_scan():
     await send_all("🟢 09:50 - Çalışmaya hazır, borsanın açılması bekleniyor...")
@@ -918,7 +1157,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. Koşan At filtresinde ROC yok. Divergence uyarısı 4H üzerinden çalışıyor.")
+    logger.info("✅ Bot çalışıyor. Koşan At ROC'suz. 4H ROC(50) uyumsuzluk uyarısı izole çalışıyor ve sıfır kesişimini takip ediyor.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
