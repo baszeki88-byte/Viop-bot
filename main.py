@@ -115,7 +115,7 @@ FETCH_SEM = asyncio.Semaphore(4)
 DIV_EXECUTOR = ThreadPoolExecutor(max_workers=4)
 DIV_FETCH_SEM = asyncio.Semaphore(2)
 ROC_4H_CACHE = {}
-ROC_4H_CACHE_TTL = 900  # 15 dakika (4H bar kapandıkça yenilenir)
+ROC_4H_CACHE_TTL = 900  # 15 dakika
 
 # ==========================================
 # YARDIMCI FONKSİYONLAR
@@ -264,6 +264,9 @@ def get_rsi(series, period=8):
     avg_gain = gain.ewm(alpha=1/period, adjust=False, min_periods=period).mean(); avg_loss = loss.ewm(alpha=1/period, adjust=False, min_periods=period).mean()
     rs = avg_gain / avg_loss; return 100 - (100 / (1 + rs))
 
+# ==========================================
+# VERİ ÇEKME KATMANI (SADECE BORSAPY / TRADINGVIEW)
+# ==========================================
 def _map_limit_to_valid_period(interval, limit):
     iv = str(interval).lower()
     lim = int(limit or 150)
@@ -278,37 +281,20 @@ def _map_limit_to_valid_period(interval, limit):
         if lim <= 450: return "6mo"
         return "1y"
     if iv in ("4h", "240m"):
-        if lim <= 60: return "3mo"
-        if lim <= 180: return "1y"
-        if lim <= 450: return "2y"
-        return "5y"
+        if lim <= 180: return "6mo"
+        if lim <= 350: return "1y"
+        return "2y"
     if iv == "1d":
         if lim <= 5: return "1mo"
         if lim <= 20: return "3mo"
         if lim <= 120: return "6mo"
         if lim <= 250: return "1y"
         return "2y"
-    if iv == "1w":
+    if iv in ("1w", "1wk"):
         if lim <= 10: return "6mo"
         if lim <= 30: return "1y"
         return "2y"
     return "1y"
-
-def fetch_ohlc(symbol, interval, limit=500):
-    period = _map_limit_to_valid_period(interval, limit)
-    for attempt in range(3):
-        try:
-            df = bp.Ticker(symbol).history(period=period, interval=interval)
-            if df is not None and not df.empty:
-                df = df.copy()
-                df.columns = [str(c).lower() for c in df.columns]
-                if not isinstance(df.index, pd.DatetimeIndex): df.index = pd.to_datetime(df.index)
-                if df.index.tz is None: df.index = df.index.tz_localize(TIMEZONE)
-                else: df.index = df.index.tz_convert(TIMEZONE)
-                return df.tail(limit + 2)
-        except Exception as e:
-            logger.error(f"Veri çekme hatası ({symbol} {interval}): {e}"); time_module.sleep(2)
-    return None
 
 def normalize_ohlc_df(df):
     df = df.copy()
@@ -321,6 +307,80 @@ def normalize_ohlc_df(df):
         df.index = df.index.tz_convert(TIMEZONE)
     return df
 
+def _fetch_bp_raw(symbol, bp_interval, period, tail_limit=None):
+    """Sadece borsapy/TradingView'den ham veri çeker. Geçersiz interval/period göndermez."""
+    for attempt in range(3):
+        try:
+            df = bp.Ticker(symbol).history(period=period, interval=bp_interval)
+            if df is not None and not df.empty:
+                df = normalize_ohlc_df(df)
+                if tail_limit:
+                    df = df.tail(tail_limit)
+                return df
+        except Exception as e:
+            logger.error(f"Veri çekme hatası ({symbol} {bp_interval} {period}): {e}")
+            time_module.sleep(2)
+    return None
+
+def _resample_1h_to_4h(df1h, limit=None):
+    """TradingView 1H verisini BIST seansına uygun 4H barlarına çevirir:
+    10:00-14:00 (10:00 etiketli) ve 14:00-18:00 (14:00 etiketli)."""
+    if df1h is None or df1h.empty:
+        return None
+    df = normalize_ohlc_df(df1h)
+    req_cols = {"open", "high", "low", "close"}
+    if not req_cols.issubset(set(df.columns)):
+        return None
+
+    times = df.index.time
+    mask_morning = (times >= dt_time(9, 45)) & (times < dt_time(14, 0))
+    mask_afternoon = (times >= dt_time(14, 0)) & (times < dt_time(18, 0))
+    df = df[mask_morning | mask_afternoon]
+    if df.empty:
+        return None
+
+    buckets = []
+    for ts in df.index:
+        d = ts.date()
+        tt = ts.time()
+        bdt = datetime.combine(d, dt_time(10, 0) if tt < dt_time(14, 0) else dt_time(14, 0))
+        buckets.append(TIMEZONE.localize(bdt))
+
+    df = df.copy()
+    df["_bucket"] = buckets
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in df.columns:
+        agg["volume"] = "sum"
+
+    ohlc = df.groupby("_bucket").agg(agg)
+    ohlc.index = pd.DatetimeIndex(ohlc.index, tz=TIMEZONE)
+    ohlc = ohlc.dropna(subset=["open", "high", "low", "close"])
+    if limit:
+        ohlc = ohlc.tail(limit)
+    return ohlc if not ohlc.empty else None
+
+def fetch_ohlc(symbol, interval, limit=500):
+    iv = str(interval).lower()
+
+    # 4H / 240m asla doğrudan borsapy'ye gönderilmez (Yahoo fallback / delisted hatasını önler).
+    # TradingView'den 1H çekilip yerelde 4H'ya resample edilir.
+    if iv in ("4h", "240m"):
+        if limit <= 180:
+            p_1h = "6mo"
+        elif limit <= 350:
+            p_1h = "1y"
+        else:
+            p_1h = "2y"
+        df1h = _fetch_bp_raw(symbol, "1h", p_1h)
+        if df1h is None:
+            return None
+        return _resample_1h_to_4h(df1h, limit=limit + 2)
+
+    # 1w -> borsapy/TradingView'de 1wk olarak geçer
+    bp_interval = "1wk" if iv in ("1w", "1wk") else interval
+    period = _map_limit_to_valid_period(iv, limit)
+    return _fetch_bp_raw(symbol, bp_interval, period, tail_limit=limit + 2)
+
 async def fetch_ohlc_async(symbol, interval, limit=500):
     cache_key = f"{symbol}_{interval}_{limit}"
     if cache_key in DATA_CACHE:
@@ -329,7 +389,7 @@ async def fetch_ohlc_async(symbol, interval, limit=500):
     try:
         async with FETCH_SEM:
             await asyncio.sleep(0.3); loop = asyncio.get_running_loop()
-            df = await asyncio.wait_for(loop.run_in_executor(EXECUTOR, fetch_ohlc, symbol, interval, limit), timeout=20.0)
+            df = await asyncio.wait_for(loop.run_in_executor(EXECUTOR, fetch_ohlc, symbol, interval, limit), timeout=25.0)
             if df is not None: DATA_CACHE[cache_key] = (df, time_module.time())
             return df
     except asyncio.TimeoutError: logger.warning(f"Timeout: {symbol} {interval}"); return None
@@ -337,7 +397,7 @@ async def fetch_ohlc_async(symbol, interval, limit=500):
 
 async def fetch_4h_isolated(symbol, limit=150):
     """Koşan At veri havuzundan tamamen bağımsız 4H veri çekimi.
-    Geçerli periyotlarla önce 4h, sonra 240m, en olmazsa 1h -> 4h resample dener.
+    Sadece borsapy/TradingView 1H çekilir ve yerelde 4H'ya resample edilir.
     Hata durumunda (None, hata_metni) döner."""
     cache_key = f"4H_{symbol}_{limit}"
     if cache_key in ROC_4H_CACHE:
@@ -351,53 +411,28 @@ async def fetch_4h_isolated(symbol, limit=150):
 
         def _work():
             min_needed = 92
-            last_err = None
-            # 1) Doğrudan 4h (geçerli periyot: 1y)
+            period_1h = "6mo" if limit <= 180 else ("1y" if limit <= 350 else "2y")
             try:
-                df = bp.Ticker(symbol).history(period="1y", interval="4h")
-                if df is not None and not df.empty:
-                    df = normalize_ohlc_df(df).tail(limit + 2)
-                    if len(df) >= min_needed:
-                        return df, None
-                    last_err = f"4h yetersiz ({len(df)} bar)"
+                df1h = _fetch_bp_raw(symbol, "1h", period_1h)
+                if df1h is None or df1h.empty:
+                    return None, f"1h verisi alınamadı (period={period_1h})"
+                ohlc = _resample_1h_to_4h(df1h, limit=limit + 2)
+                if ohlc is None or ohlc.empty:
+                    return None, "1h->4h resample boş döndü"
+                if len(ohlc) < min_needed:
+                    return None, f"1h->4h resample yetersiz ({len(ohlc)} bar, min {min_needed})"
+                return ohlc, None
             except Exception as e:
-                last_err = f"4h: {e}"
-
-            # 2) 240m denemesi (geçerli periyot: 1y)
-            try:
-                df = bp.Ticker(symbol).history(period="1y", interval="240m")
-                if df is not None and not df.empty:
-                    df = normalize_ohlc_df(df).tail(limit + 2)
-                    if len(df) >= min_needed:
-                        return df, None
-                    last_err = f"{last_err} | 240m yetersiz ({len(df)} bar)" if last_err else f"240m yetersiz ({len(df)} bar)"
-            except Exception as e:
-                last_err = f"{last_err} | 240m: {e}" if last_err else f"240m: {e}"
-
-            # 3) 1h çekip 4h'ya resample (geçerli periyot: 1y)
-            try:
-                df1h = bp.Ticker(symbol).history(period="1y", interval="1h")
-                if df1h is not None and not df1h.empty:
-                    df1h = normalize_ohlc_df(df1h)
-                    ohlc = df1h.resample("4h").agg({
-                        "open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"
-                    }).dropna(subset=["open", "high", "low", "close"]).tail(limit + 2)
-                    if not ohlc.empty and len(ohlc) >= min_needed:
-                        return ohlc, None
-                    last_err = f"{last_err} | 1h resample yetersiz ({len(ohlc)} bar)" if last_err else f"1h resample yetersiz ({len(ohlc)} bar)"
-            except Exception as e:
-                last_err = f"{last_err} | 1h resample: {e}" if last_err else f"1h resample: {e}"
-
-            return None, (last_err or "Bilinmeyen 4H veri hatası")
+                return None, f"1h->4h: {e}"
 
         try:
-            df4h, err = await asyncio.wait_for(loop.run_in_executor(DIV_EXECUTOR, _work), timeout=25.0)
+            df4h, err = await asyncio.wait_for(loop.run_in_executor(DIV_EXECUTOR, _work), timeout=30.0)
             if df4h is not None:
                 ROC_4H_CACHE[cache_key] = (df4h, time_module.time())
                 return df4h.copy(), None
             return None, err
         except asyncio.TimeoutError:
-            return None, "4H timeout (25 sn)"
+            return None, "4H (1h resample) timeout (30 sn)"
         except Exception as e:
             return None, str(e)
 
@@ -598,10 +633,9 @@ async def check_divergence_4h(sym, df_4h_raw):
             ids = await send_all(alert_msg)
             DIVERGENCE_LAST[sym] = {"direction": alert_dir, "time": now, "bar_time": last_closed_bar}
 
-            # ROC takip listesine ekle / güncelle (haftalık temizliğe kadar kalır)
             ROC_TRACKERS[sym] = {
                 "symbol": sym,
-                "direction": alert_dir,  # LONG veya SHORT
+                "direction": alert_dir,
                 "type": "Bullish" if alert_dir == "LONG" else "Bearish",
                 "alert_roc": float(roc_vals[-1]),
                 "alert_price": float(price_vals[-1]),
@@ -671,7 +705,6 @@ async def track_kosan(sym, df5, df_1h):
 
 async def check_kosan_at(sym, df_1h_raw, df_4h_raw=None):
     try:
-        # NOT: Divergence kontrolü artık burada değil, izole 4H dalında çalışıyor.
         has_trade = sym in KOSAN_AT_TRADES
         df_5m = await fetch_ohlc_async(sym, "5m", limit=500 if has_trade else 150)
         df_5m = closed_only(df_5m, "5m")
@@ -686,7 +719,7 @@ async def check_kosan_at(sym, df_1h_raw, df_4h_raw=None):
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
         
         # Koşan At: sadece 1H RSI(14) + 5M RSI(8)/EMA(50). ROC kullanılmıyor.
-        # NOT: df_1h_raw açık (kapanmamış) 1H mumunu içerir; merge_asof ile güncel 1H RSI kullanılır.
+        # df_1h_raw açık (kapanmamış) 1H mumunu içerir; merge_asof ile güncel 1H RSI kullanılır.
         df = pd.merge_asof(df_5m[['open', 'high', 'low', 'close', 'rsi', 'ema50']].sort_index(), df_1h[['rsi_1h']].sort_index(), left_index=True, right_index=True, direction='backward')
         
         df = df.dropna()
@@ -1047,7 +1080,7 @@ async def weekly_summary_and_cleanup():
 
 async def run_divergence_branch():
     """4H ROC(50) uyumsuzluk uyarılarını Koşan At'tan bağımsız çalıştırır.
-    4H verisi alınamayan hisseler varsa sessiz atlamaz, açık hata mesajı gönderir."""
+    4H verisi (1h'den resample) alınamayan hisseler varsa sessiz atlamaz, açık hata mesajı gönderir."""
     errors = []
     async def work_div(sym):
         try:
@@ -1072,7 +1105,7 @@ async def run_divergence_branch():
         msg = (
             f"🚨 <b>SİSTEM HATASI</b>\n"
             f"⚠️ <b>4H Veri / Uyumsuzluk Sorunu</b>\n"
-            f"{failed}/{len(ALL_SYMBOLS)} hisse için 4H verisi alınamadı.\n"
+            f"{failed}/{len(ALL_SYMBOLS)} hisse için 4H verisi (1h resample) alınamadı.\n"
             f"🔎 <b>Örnek hata:</b> {sample}"
         )
         await send_all(msg)
@@ -1089,6 +1122,7 @@ async def tick(force=False):
         sem = asyncio.Semaphore(10)
         async def fetch_1h(s):
             async with sem:
+                # 1H açık (kapanmamış) mum dahil — Koşan At için gerekli
                 df_1h = await fetch_ohlc_async(s, "1h", limit=150)
                 if df_1h is not None: df_1h_cache[s] = df_1h
                 return s
@@ -1128,7 +1162,6 @@ async def clear_daily_state():
         await send_all(summary_msg)
         
         DATA_CACHE.clear(); LATEST_PRICES.clear()
-        # NOT: ROC_TRACKERS ve DIVERGENCE_LAST gün sonunda silinmez; sadece haftalık temizlikte silinir.
         KOSAN_DAILY_STATS.update({"signals": 0, "tp_4": 0, "tp_3": 0, "tp_2_5": 0, "tp_2_0": 0, "tp_1_5": 0, "sl": 0, "zb_exit": 0})
         save_trades()
     await send_all("🧹 <b>Gün Sonu Temizliği</b>\nSaat 18:30 oldu. Günlük istatistikler sıfırlandı. <b>Açık pozisyonlar (Trend Takip ve 4H ROC Uyumsuzluk Takibi Dahil) korunuyor ve yarın takip edilecek.</b>")
@@ -1190,7 +1223,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. Koşan At ROC'suz (1H açık mum dahil). 4H ROC(50) uyumsuzluk uyarısı izole çalışıyor ve sıfır kesişimini takip ediyor.")
+    logger.info("✅ Bot çalışıyor. Veri kaynağı: sadece borsapy/TradingView. 4H uyumsuzluk 1H->4H resample ile izole çalışıyor.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
