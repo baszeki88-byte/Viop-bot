@@ -112,7 +112,7 @@ DATA_CACHE = {}; CACHE_TTL = 60
 EXECUTOR = ThreadPoolExecutor(max_workers=20)
 FETCH_SEM = asyncio.Semaphore(4)
 
-# 1H uyumsuzluk için ekstra hata takibi
+# Hata ve fallback takibi
 LAST_FETCH_ERRORS = {}
 TV_FALLBACK_DETECTED = False
 
@@ -277,8 +277,35 @@ def normalize_ohlc_df(df):
         df.index = df.index.tz_convert(TIMEZONE)
     return df
 
+def _map_limit_to_period(interval, limit):
+    """limit değerini borsapy'nin kabul ettiği geçerli period aralığına çevirir."""
+    iv = str(interval).lower()
+    lim = int(limit or 150)
+    if iv in ("1m", "2m", "3m", "5m", "15m", "30m"):
+        if lim <= 80: return "5d"
+        if lim <= 250: return "1mo"
+        if lim <= 600: return "3mo"
+        return "6mo"
+    if iv in ("1h", "60m"):
+        if lim <= 80: return "1mo"
+        if lim <= 220: return "3mo"
+        if lim <= 450: return "6mo"
+        if lim <= 900: return "1y"
+        return "2y"
+    if iv == "1d":
+        if lim <= 25: return "1mo"
+        if lim <= 70: return "3mo"
+        if lim <= 140: return "6mo"
+        if lim <= 260: return "1y"
+        return "2y"
+    if iv in ("1w", "1wk"):
+        if lim <= 10: return "6mo"
+        if lim <= 30: return "1y"
+        return "2y"
+    return "1y"
+
 def _resample_1h_to_4h(df1h, limit=None):
-    """Sadece manuel 4H analiz için 1H -> 4H yerel dönüşüm (BIST seans blokları)."""
+    """Manuel analiz için 1H verisini BIST seans bloklarına göre 4H'ya çevirir."""
     if df1h is None or df1h.empty:
         return None
     df = normalize_ohlc_df(df1h)
@@ -314,36 +341,36 @@ def _resample_1h_to_4h(df1h, limit=None):
     return ohlc if not ohlc.empty else None
 
 def _fetch_bp_raw(symbol, bp_interval, limit):
-    """Sadece borsapy/TradingView'den native 'N bar' formatıyla veri çeker."""
+    """Sadece borsapy/TradingView'den geçerli period aralığı ile veri çeker."""
     global TV_FALLBACK_DETECTED
-    period = f"{int(limit) + 2} bar"
+    iv = str(bp_interval).lower()
+    bp_iv = "1wk" if iv in ("1w", "1wk") else bp_interval
+    period = _map_limit_to_period(bp_iv, limit)
+
     for attempt in range(3):
         try:
-            df = bp.Ticker(symbol).history(period=period, interval=bp_interval)
+            df = bp.Ticker(symbol).history(period=period, interval=bp_iv)
             if df is not None and not df.empty:
                 df = normalize_ohlc_df(df)
                 return df.tail(int(limit) + 2)
         except Exception as e:
             err_str = str(e)
-            LAST_FETCH_ERRORS[(symbol, bp_interval)] = err_str
-            if ".IS" in err_str or "possibly delisted" in err_str or "Invalid period" in err_str:
+            LAST_FETCH_ERRORS[(symbol, bp_iv)] = err_str
+            if ".IS" in err_str or "possibly delisted" in err_str or "Invalid period" in err_str or "Invalid interval" in err_str:
                 TV_FALLBACK_DETECTED = True
-            logger.error(f"Veri çekme hatası ({symbol} {bp_interval} {period}): {err_str}")
+            logger.error(f"Veri çekme hatası ({symbol} {bp_iv} {period}): {err_str}")
             time_module.sleep(2)
     return None
 
 def fetch_ohlc(symbol, interval, limit=500):
     iv = str(interval).lower()
-
-    # 4H asla doğrudan borsapy'ye istenmez; sadece manuel analiz için 1H'den resample edilir.
+    # 4H asla doğrudan borsapy'ye istenmez (Yahoo fallback / Invalid interval hatasını önler).
     if iv in ("4h", "240m"):
-        limit_1h = int(limit) * 3
+        limit_1h = min(int(limit) * 3, 1200)
         df1h = _fetch_bp_raw(symbol, "1h", limit_1h)
         if df1h is None:
             return None
         return _resample_1h_to_4h(df1h, limit=limit)
-
-    # 1w -> TradingView/borsapy'de 1wk desteği; orijinalde 1w çalışıyordu, aynen bırakıyoruz.
     return _fetch_bp_raw(symbol, interval, limit)
 
 async def fetch_ohlc_async(symbol, interval, limit=500):
@@ -1034,7 +1061,7 @@ async def run_divergence_branch(df_1h_cache):
         tv_hint = False
         for s, e in errors[:3]:
             sample_parts.append(f"{s}: {e}")
-            if ".IS" in str(e) or "possibly delisted" in str(e) or "Invalid period" in str(e):
+            if ".IS" in str(e) or "possibly delisted" in str(e) or "Invalid period" in str(e) or "Invalid interval" in str(e):
                 tv_hint = True
         sample = "; ".join(sample_parts)
         hint = "\n💡 <b>Not:</b> TradingView oturumu düşmüş/engellenmiş görünüyor. <code>TV_SESSION</code> ve <code>TV_SESSION_SIGN</code> çerezlerini yenileyin." if tv_hint else ""
