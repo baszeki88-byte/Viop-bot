@@ -67,7 +67,7 @@ TIMEZONE = pytz.timezone("Europe/Istanbul")
 TR_HOLIDAYS = holidays.Turkey(years=range(2024, 2031))
 
 # ==========================================
-# WHITE / RED LIST (VADELİ 1!) — ASTOR, VESTL, XU030 çıkarıldı
+# WHITE / RED LIST (VADELİ 1!)
 # ==========================================
 WHITE_LIST = ["EKGYO1!", "MGROS1!", "TRALT1!", "THYAO1!", "TRMET1!", "PGSUS1!", "KRDMD1!", "ODAS1!", "ALARK1!", "AKSEN1!", "TOASO1!", "ARCLK1!", "TTKOM1!", "SISE1!", "FROTO1!", "TKFEN1!", "HALKB1!", "GUBRF1!", "ASELS1!", "PETKM1!", "KCHOL1!", "ISCTR1!"]
 RED_LIST = ["EREGL1!", "SASA1!", "SAHOL1!", "AEFES1!", "AKBNK1!", "TAVHL1!", "GARAN1!", "SOKM1!", "ULKER1!", "BIMAS1!", "DOHOL1!", "TUPRS1!", "ENKAI1!", "OYAKC1!", "BRSAN1!", "CIMSA1!", "VAKBN1!", "ENJSA1!", "TCELL1!", "YKBNK1!", "DOAS1!"]
@@ -84,16 +84,12 @@ KOSAN_RSI_PERIOD = 8; KOSAN_LONG_LEVEL = 75; KOSAN_SHORT_LEVEL = 35
 SL_PCT = 2.0; WHITE_BASE_TP_PCT = 3.0; RED_BASE_TP_PCT = 2.0
 TREND_RSI_LONG_MIN = 55; TREND_RSI_SHORT_MAX = 45
 
-# 4H ROC(50) filtresi (tüm liste)
-ROC_4H_PERIOD = 50
-ROC_4H_LONG_MIN = 0.3
-ROC_4H_SHORT_MAX = -0.3
-
-# 1H Divergence (Uyumsuzluk) uyarı parametreleri
+# 4H Divergence (Uyumsuzluk) uyarı parametreleri
 DIV_LOOKBACK = 40
 DIV_ORDER = 3
 DIV_FRESH_BARS = 8
 DIV_COOLDOWN_HOURS = 4
+DIV_ROC_PERIOD = 50
 
 WHITE_ZB_TP_PCT = 4.0; RED_ZB_TP_PCT = 3.0; ZB_LOOKBACK = 18; ZB_ORDER = 2; MAX_SIGNAL_LAG_MIN = 30
 
@@ -333,14 +329,14 @@ def check_zeki_bey_series(rsi_series, idx, direction, lookback=18, order=2):
             if prev_val >= proj_prev and curr_val < proj_curr: return True
     return False
 
-# --- 1H DIVERGENCE (UYUMSUZLUK) UYARISI ---
-async def check_divergence_1h(sym, df_1h_raw):
+# --- 4H DIVERGENCE (UYUMSUZLUK) UYARISI ---
+async def check_divergence_4h(sym, df_4h_raw):
     try:
-        if df_1h_raw is None or len(df_1h_raw) < 70: return
-        df = closed_only(df_1h_raw, "1h")
-        if df is None or len(df) < 70: return
+        if df_4h_raw is None or len(df_4h_raw) < 90: return
+        df = closed_only(df_4h_raw, "4h")
+        if df is None or len(df) < 90: return
         df = df.copy()
-        df['roc_50'] = df['close'].pct_change(50) * 100
+        df['roc_50'] = df['close'].pct_change(DIV_ROC_PERIOD) * 100
         df = df.dropna(subset=['close', 'roc_50'])
         if len(df) < 20: return
         last_closed_bar = df.index[-1]
@@ -377,7 +373,7 @@ async def check_divergence_1h(sym, df_1h_raw):
                     t1 = look.index[p1]; t2 = look.index[p2]
                     alert_msg = (
                         f"⚠️ <b>UYUMSUZLUK UYARISI (Bearish) — {sym}</b>\n\n"
-                        f"1H grafikte fiyat yükseliyor ama ROC momentumu zayıflıyor:\n"
+                        f"4H grafikte fiyat yükseliyor ama ROC momentumu zayıflıyor:\n"
                         f"• Tepe 1 ({t1.strftime('%d.%m %H:%M')}): Fiyat {price_vals[p1]:,.2f} | ROC(50) {roc_vals[p1]:+.2f}\n"
                         f"• Tepe 2 ({t2.strftime('%d.%m %H:%M')}): Fiyat {price_vals[p2]:,.2f} | ROC(50) {roc_vals[p2]:+.2f}\n"
                         f"• Şu an: Fiyat {price_vals[-1]:,.2f} | ROC(50) {roc_vals[-1]:+.2f}\n\n"
@@ -397,7 +393,7 @@ async def check_divergence_1h(sym, df_1h_raw):
                         tt1 = look.index[t1i]; tt2 = look.index[t2i]
                         alert_msg = (
                             f"⚠️ <b>UYUMSUZLUK UYARISI (Bullish) — {sym}</b>\n\n"
-                            f"1H grafikte fiyat düşüyor ama ROC satış baskısı zayıflıyor:\n"
+                            f"4H grafikte fiyat düşüyor ama ROC satış baskısı zayıflıyor:\n"
                             f"• Dip 1 ({tt1.strftime('%d.%m %H:%M')}): Fiyat {price_vals[t1i]:,.2f} | ROC(50) {roc_vals[t1i]:+.2f}\n"
                             f"• Dip 2 ({tt2.strftime('%d.%m %H:%M')}): Fiyat {price_vals[t2i]:,.2f} | ROC(50) {roc_vals[t2i]:+.2f}\n"
                             f"• Şu an: Fiyat {price_vals[-1]:,.2f} | ROC(50) {roc_vals[-1]:+.2f}\n\n"
@@ -467,11 +463,11 @@ async def track_kosan(sym, df5, df_1h):
                     
     if changed: save_trades()
 
-async def check_kosan_at(sym, df_1h_raw):
+async def check_kosan_at(sym, df_1h_raw, df_4h_raw):
     try:
-        # Divergence uyarısı her taramada bağımsız çalışır
-        if df_1h_raw is not None:
-            await check_divergence_1h(sym, df_1h_raw)
+        # Divergence uyarısı 4H üzerinden bağımsız çalışır
+        if df_4h_raw is not None:
+            await check_divergence_4h(sym, df_4h_raw)
 
         has_trade = sym in KOSAN_AT_TRADES
         df_5m = await fetch_ohlc_async(sym, "5m", limit=500 if has_trade else 150)
@@ -486,15 +482,8 @@ async def check_kosan_at(sym, df_1h_raw):
         if df_1h_raw is None or len(df_1h_raw) < 20: return
         df_1h = df_1h_raw.copy(); df_1h['rsi_1h'] = get_rsi(df_1h['close'], 14)
         
-        # 4H ROC(50) tüm hisseler için
-        df_4h_raw = await fetch_ohlc_async(sym, "4h", limit=150)
-        if df_4h_raw is None or df_4h_raw.empty: return
-        if len(df_4h_raw) < ROC_4H_PERIOD + 2: return
-        df_4h = df_4h_raw.copy()
-        df_4h['roc_50'] = df_4h['close'].pct_change(ROC_4H_PERIOD) * 100
-        
+        # 4H ROC filtresi kaldırıldı — sadece 1H RSI + 5M RSI/EMA kullanılıyor
         df = pd.merge_asof(df_5m[['open', 'high', 'low', 'close', 'rsi', 'ema50']].sort_index(), df_1h[['rsi_1h']].sort_index(), left_index=True, right_index=True, direction='backward')
-        df = pd.merge_asof(df.sort_index(), df_4h[['roc_50']].sort_index(), left_index=True, right_index=True, direction='backward')
         
         df = df.dropna()
         if len(df) < 2: return
@@ -507,9 +496,9 @@ async def check_kosan_at(sym, df_1h_raw):
         curr, prev = df.iloc[-1], df.iloc[-2]
         
         long_cond = (prev['rsi'] <= KOSAN_LONG_LEVEL and curr['rsi'] > KOSAN_LONG_LEVEL and curr['close'] > curr['ema50'] 
-                     and curr['rsi_1h'] > TREND_RSI_LONG_MIN and curr['roc_50'] > ROC_4H_LONG_MIN)
+                     and curr['rsi_1h'] > TREND_RSI_LONG_MIN)
         short_cond = (prev['rsi'] >= KOSAN_SHORT_LEVEL and curr['rsi'] < KOSAN_SHORT_LEVEL and curr['close'] < curr['ema50'] 
-                      and curr['rsi_1h'] < TREND_RSI_SHORT_MAX and curr['roc_50'] < ROC_4H_SHORT_MAX)
+                      and curr['rsi_1h'] < TREND_RSI_SHORT_MAX)
         
         if not (long_cond or short_cond): return
         direction = "LONG" if long_cond else "SHORT"; entry = float(curr['close'])
@@ -522,8 +511,7 @@ async def check_kosan_at(sym, df_1h_raw):
                f"{badge(sym)} | <i>{saat_etiket}</i>\n"
                f"✅ <b>1. Giriş: {alloc_tl:,.0f} TL</b>\n\n"
                f"{dir_emoji} <b>Yön:</b> {direction}\n"
-               f"📊 <b>1H RSI(14):</b> {curr['rsi_1h']:.1f} | <b>5M RSI(8):</b> {curr['rsi']:.1f}\n"
-               f"⏱ <b>4H ROC(50):</b> {curr['roc_50']:+.2f} (Eşik: ±{ROC_4H_LONG_MIN})\n\n"
+               f"📊 <b>1H RSI(14):</b> {curr['rsi_1h']:.1f} | <b>5M RSI(8):</b> {curr['rsi']:.1f}\n\n"
                f"💰 <b>Giriş (Sinyal):</b> {entry:,.2f}\n"
                f"🛑 <b>Stop (SL %{SL_PCT}):</b> {sl:,.2f}\n"
                f"🎯 <b>TP (%{tp_pct}):</b> {tp:,.2f}\n\n"
@@ -825,15 +813,18 @@ async def tick(force=False):
     SCAN_TIME = datetime.now(TIMEZONE)
     logger.info(f"🔄 Tarama başladı. (Zaman: {datetime.now(TIMEZONE).strftime('%H:%M')})")
     df_1h_cache = {}
+    df_4h_cache = {}
     try:
         sem = asyncio.Semaphore(10)
-        async def fetch_1h(s):
+        async def fetch_1h_and_4h(s):
             async with sem:
-                df = await fetch_ohlc_async(s, "1h", limit=150)
-                if df is not None: df_1h_cache[s] = df
+                df_1h = await fetch_ohlc_async(s, "1h", limit=150)
+                df_4h = await fetch_ohlc_async(s, "4h", limit=150)
+                if df_1h is not None: df_1h_cache[s] = df_1h
+                if df_4h is not None: df_4h_cache[s] = df_4h
                 return s
-        await asyncio.gather(*[fetch_1h(s) for s in ALL_SYMBOLS])
-    except Exception as e: logger.error(f"1H toplu veri çekme hatası: {e}")
+        await asyncio.gather(*[fetch_1h_and_4h(s) for s in ALL_SYMBOLS])
+    except Exception as e: logger.error(f"1H/4H toplu veri çekme hatası: {e}")
     try:
         async def run_kosan_branch():
             sem_kosan = asyncio.Semaphore(10)
@@ -841,8 +832,9 @@ async def tick(force=False):
                 async with sem_kosan:
                     try:
                         df_1h = df_1h_cache.get(sym)
+                        df_4h = df_4h_cache.get(sym)
                         if df_1h is None: return False
-                        await check_kosan_at(sym, df_1h); return True
+                        await check_kosan_at(sym, df_1h, df_4h); return True
                     except Exception as e: logger.error(f"Koşan At tarama hatası ({sym}): {e}"); return False
             return await asyncio.gather(*[work_kosan(s) for s in ALL_SYMBOLS])
         
@@ -926,7 +918,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
     
     sched.start()
-    logger.info("✅ Bot çalışıyor. 4H ROC(50) ±0.3 filtresi aktif. Tarama saatleri değişmedi.")
+    logger.info("✅ Bot çalışıyor. Koşan At filtresinde ROC yok. Divergence uyarısı 4H üzerinden çalışıyor.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
