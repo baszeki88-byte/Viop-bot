@@ -281,9 +281,7 @@ def _map_limit_to_period(interval, limit):
     lim = int(limit or 150)
     if iv in ("1m", "2m", "3m", "5m", "15m", "30m"):
         if lim <= 80: return "5d"
-        if lim <= 250: return "1mo"
-        if lim <= 600: return "3mo"
-        return "6mo"
+        return "1mo"  # 5m veride en fazla son 59 gün var; 1 ay yeterli
     if iv in ("1h", "60m"):
         if lim <= 80: return "1mo"
         if lim <= 220: return "3mo"
@@ -1187,7 +1185,7 @@ async def main():
     sched.add_job(task_afternoon_summary, CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone=TIMEZONE))
 
     sched.start()
-    logger.info("✅ Bot çalışıyor (SPOT v2). Uyumsuzluk 1H ROC(100) üzerinden çalışıyor. Koşan At ROC'suz ve 1H açık mum dahil.")
+    logger.info("✅ Bot çalışıyor (SPOT v3). Uyumsuzluk 1H ROC(100) üzerinden çalışıyor. Koşan At ROC'suz ve 1H açık mum dahil.")
     while True: await asyncio.sleep(3600)
 
 if __name__ == "__main__":
